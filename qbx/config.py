@@ -38,6 +38,7 @@ __all__ = [
     "AppConfig",
     "REDACTED",
     "config_patch_is_soft",
+    "config_patch_is_interceptor_lifecycle",
     "apply_provider_env_keys",
     "load_provisional_yaml",
     "cli_overrides_from_args",
@@ -69,7 +70,6 @@ DEFAULT_METADATA_SOURCES = [
 
 DEFAULT_QUALITY_ORDER = [
     "1080p hevc",
-    "720p hevc",
     "1080p x264",
     "720p",
     "2160p",
@@ -97,7 +97,8 @@ _SOFT_TOP_LEVEL = frozenset({
 })
 
 # Interceptor knobs read live from ConfigStore each scan. ``enabled`` is
-# structural (start/stop lifecycle) and forces a hard rebind.
+# start/stop only (see config_patch_is_interceptor_lifecycle) and does not
+# need a qBittorrent client rebuild.
 _SOFT_INTERCEPTOR_KEYS = frozenset({
     "poll_seconds",
     "sync_poll_seconds",
@@ -142,6 +143,7 @@ _SOFT_INTERCEPTOR_KEYS = frozenset({
     "metadata_fetch_timeout_seconds",
     "metadata_wait_seconds",
     "policy_min_interval_seconds",
+    "snapshot_max_age_seconds",
     "webseed_cache_seconds",
     "stall_after_seconds",
     "file_stall_sample_budget_per_pass",
@@ -168,6 +170,27 @@ def config_patch_is_soft(patch: dict[str, Any]) -> bool:
                 return False
             continue
         # qbt / server / providers / anonymity / automation / unknown → hard
+        return False
+    return True
+
+
+def config_patch_is_interceptor_lifecycle(patch: dict[str, Any]) -> bool:
+    """True when the only interceptor change is enabled on/off.
+
+    Start/stop the interceptor task without tearing down the qBittorrent client.
+    """
+    if not isinstance(patch, dict) or "interceptor" not in patch:
+        return False
+    ix = patch.get("interceptor")
+    if not isinstance(ix, dict) or "enabled" not in ix:
+        return False
+    if set(ix.keys()) - {"enabled"}:
+        return False
+    for key in patch:
+        if key in {"interceptor", "configured"}:
+            continue
+        if key in _SOFT_TOP_LEVEL:
+            continue
         return False
     return True
 
@@ -214,6 +237,11 @@ class InterceptorConfig(BaseModel):
     # every torrent. Batches that add or remove torrents always run
     # immediately; manual scans are never debounced. 0 disables the debounce.
     policy_min_interval_seconds: int = 30
+    # How old the sync/maindata snapshot may get before scans stop trusting
+    # it and fall back to the torrents/info API. Without this a dead maindata
+    # loop would pin every scan to a frozen snapshot. 0 derives the bound as
+    # max(60, sync_poll_seconds * 5).
+    snapshot_max_age_seconds: int = 0
     # Per-torrent TTL for cached torrents/webseeds lookups. The staleness
     # sweep re-reads the same URLs every pass; the cache is invalidated when
     # qbx adds or removes webseeds for a torrent. 0 disables the cache.
@@ -311,6 +339,10 @@ class InterceptorConfig(BaseModel):
     metadata_sources: list[str] = Field(default_factory=lambda: list(DEFAULT_METADATA_SOURCES))
     metadata_fetch_timeout_seconds: int = 30
     metadata_wait_seconds: int = 120
+    # BEP 19 HTTP webseed proxy for multi-file and query-string debrid URLs.
+    webseed_proxy_enabled: bool = True
+    webseed_proxy_port: int = 8485
+    webseed_proxy_interface: str = ""
 
 
 class DuplicatesConfig(BaseModel):
@@ -445,6 +477,14 @@ class CrossLinkConfig(BaseModel):
     # How long to wait for a post-link recheck before giving up (torrent
     # stays stopped on timeout — never started on an unverified link).
     recheck_timeout_seconds: int = 900
+    # How often the background cross-link sweep runs (seconds).
+    sweep_interval_seconds: int = 300
+    # Pause/defer duplicate files across simultaneously downloading torrents
+    # so one owner downloads and secondary torrents hardlink on completion.
+    coordinate_active_overlaps: bool = True
+    # Release a deferred file back to normal priority if the owner stalls
+    # without progress for longer than this duration (seconds).
+    owner_stall_seconds: int = 900
 
 
 class WatchFolderRule(BaseModel):

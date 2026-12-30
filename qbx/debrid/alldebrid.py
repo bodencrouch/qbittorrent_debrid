@@ -13,6 +13,7 @@ Every response is wrapped as ``{"status": "success"|"error", "data"|"error": ...
 from __future__ import annotations
 
 import logging
+import time
 
 from ..anonymity import scrub_magnet
 from ..config import AnonymityConfig
@@ -21,6 +22,7 @@ from .base import DebridError, DebridFile, DebridProvider, DebridStatus, Torrent
 log = logging.getLogger("qbx.debrid.ad")
 
 BASE = "https://api.alldebrid.com"
+_FIND_READY_LIST_TTL = 60.0
 
 # statusCode -> normalized state (see docs "Status code" table).
 # 0-3 processing, 4 ready, >=5 error.
@@ -40,6 +42,7 @@ class AllDebrid(DebridProvider):
     def __init__(self, api_key: str, anonymity: AnonymityConfig) -> None:
         super().__init__(api_key, anonymity)
         self._headers = {"Authorization": f"Bearer {self.api_key}"}
+        self._ready_list_cache: tuple[float, object] | None = None
 
     async def _call(self, path: str, *, data: dict | None = None) -> dict:
         async with self._client() as client:
@@ -108,14 +111,43 @@ class AllDebrid(DebridProvider):
         )
 
     async def find_ready(self, info_hash: str) -> DebridStatus | None:
-        data = await self._call("/v4.1/magnet/status", data={"status": "ready"})
-        magnets = data.get("magnets") or []
+        now = time.time()
+        cached = self._ready_list_cache
+        if cached is not None and now - cached[0] < _FIND_READY_LIST_TTL:
+            data = cached[1]
+        else:
+            data = await self._call("/v4.1/magnet/status")
+            self._ready_list_cache = (now, data)
+        magnets = data.get("magnets") or [] if isinstance(data, dict) else []
         if isinstance(magnets, dict):
             magnets = [magnets]
         wanted = info_hash.lower()
         for magnet in magnets:
-            if str(magnet.get("hash") or "").lower() == wanted:
+            if (
+                str(magnet.get("hash") or "").lower() == wanted
+                and int(magnet.get("statusCode", -1)) == 4
+            ):
                 return await self.status(str(magnet["id"]))
+        return None
+
+    async def find_any(self, info_hash: str) -> DebridStatus | None:
+        data = await self._call("/v4.1/magnet/status")
+        magnets = data.get("magnets") or [] if isinstance(data, dict) else []
+        if isinstance(magnets, dict):
+            magnets = [magnets]
+        wanted = info_hash.lower()
+        for magnet in magnets:
+            if str(magnet.get("hash") or "").lower() != wanted:
+                continue
+            code = int(magnet.get("statusCode") or 0)
+            return DebridStatus(
+                provider=self.name,
+                torrent_id=str(magnet.get("id") or ""),
+                state=_state_from_code(code),
+                progress=float(magnet.get("downloaded") or magnet.get("progress") or 0),
+                files=[],
+                raw=magnet,
+            )
         return None
 
     async def _files(self, torrent_id: str) -> list[DebridFile]:

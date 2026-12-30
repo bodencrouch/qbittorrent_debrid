@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from urllib.parse import quote, unquote
 
+import asyncio
 import httpx
 import pytest
 
 from qbx.config import QbtConfig
 from qbx.qbt import QbtClient, QbtError
-from qbx.qbt.client import _join_webseed_urls
+from qbx.qbt.client import _join_webseed_urls, _torrent_add_fields
 
 
 async def test_login_accepts_no_content_success(monkeypatch):
@@ -67,6 +68,16 @@ def test_join_webseed_urls_encodes_and_joins():
     assert unquote(parts[1]) == b
     assert "|" not in parts[0]
     assert quote(a, safe="") in joined
+
+
+def test_torrent_add_sends_stopped_and_paused():
+    data = _torrent_add_fields(paused=True, category=None, save_path=None, tags=None)
+    assert data["stopped"] == "true"
+    assert data["paused"] == "true"
+    data = _torrent_add_fields(paused=False, category="radarr", save_path=None, tags=None)
+    assert data["stopped"] == "false"
+    assert data["paused"] == "false"
+    assert data["category"] == "radarr"
 
 
 async def test_add_webseeds_posts_encoded_urls(monkeypatch):
@@ -193,5 +204,55 @@ async def test_set_share_limits_omits_action_on_older_webapi(monkeypatch):
         )
         assert "shareLimitAction" not in captured["data"]
         assert captured["data"]["ratioLimit"] == 0
+    finally:
+        await client.aclose()
+
+
+async def test_aclose_does_not_hang_on_stuck_httpx(monkeypatch):
+    client = QbtClient(QbtConfig(url="http://127.0.0.1:1"))
+
+    async def hang_aclose():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(client._client, "aclose", hang_aclose)
+    await asyncio.wait_for(client.aclose(), timeout=3.5)
+
+
+async def test_supports_webseeds_does_not_poison_cache_on_transient_qbt_error(monkeypatch):
+    from qbx.qbt import QbtError
+
+    client = QbtClient(QbtConfig(url="http://127.0.0.1:8084"))
+    attempts = {"n": 0}
+
+    async def flaky_version():
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise QbtError("transient timeout")
+        return "2.15.1"
+
+    monkeypatch.setattr(client, "webapi_version", flaky_version)
+    try:
+        assert await client.supports_webseeds() is False
+        assert client._webseed_supported is None  # not poisoned
+        assert await client.supports_webseeds() is True
+        assert client._webseed_supported is True
+    finally:
+        await client.aclose()
+
+
+async def test_supports_webseeds_caches_false_for_older_webapi(monkeypatch):
+    client = QbtClient(QbtConfig(url="http://127.0.0.1:8084"))
+    calls = {"n": 0}
+
+    async def old_version():
+        calls["n"] += 1
+        return "2.9.3"
+
+    monkeypatch.setattr(client, "webapi_version", old_version)
+    try:
+        assert await client.supports_webseeds() is False
+        assert await client.supports_webseeds() is False
+        assert calls["n"] == 1
+        assert client._webseed_supported is False
     finally:
         await client.aclose()

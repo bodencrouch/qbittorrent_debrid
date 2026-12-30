@@ -68,3 +68,53 @@ async def test_disabled_duplicates_clears_stale_tag_and_resumes(tmp_path):
     assert ("remove_tags", ["a"], TAG_DUPLICATE) in qbt.calls
     assert ("resume", ["a"]) in qbt.calls
     assert any(e["kind"] == "duplicates.cleared" for e in events.history)
+
+
+def test_default_quality_order_and_cross_link_config_defaults():
+    from qbx.config import CrossLinkConfig, DEFAULT_QUALITY_ORDER
+
+    assert DEFAULT_QUALITY_ORDER == [
+        "1080p hevc",
+        "1080p x264",
+        "720p",
+        "2160p",
+        "vr",
+        "other",
+    ]
+    cfg = CrossLinkConfig()
+    assert cfg.sweep_interval_seconds == 300
+    assert cfg.coordinate_active_overlaps is True
+    assert cfg.owner_stall_seconds == 900
+    assert cfg.link_budget_per_pass == 5
+
+
+def test_quality_rank_smart_codec_and_resolution_ordering():
+    from qbx.config import DEFAULT_QUALITY_ORDER
+    from qbx.engine.interceptor import _quality_rank
+
+    custom_order = ["1080p hevc", "1080p x264", "1080p", "720p", "2160p", "480p"]
+    assert (
+        _quality_rank({"name": "Film.2024.1080p.x265.mkv"}, custom_order)
+        < _quality_rank({"name": "Film.2024.1080p.H264.mkv"}, custom_order)
+        < _quality_rank({"name": "Film.2024.1080p.WEB-DL.mkv"}, custom_order)
+        < _quality_rank({"name": "Film.2024.720p.BluRay.mkv"}, custom_order)
+        < _quality_rank({"name": "Film.2024.4K.HDR.mkv"}, custom_order)
+        < _quality_rank({"name": "Film.2024.480p.DVDRip.mkv"}, custom_order)
+    )
+    assert _quality_rank({"name": "Film.2024.2160p.mkv"}, custom_order) == _quality_rank(
+        {"name": "Film.2024.4K.mkv"}, custom_order
+    )
+
+    # Default quality order promotes 1080p HEVC -> 1080p x264/generic -> 720p -> 2160p/4K -> VR -> 480p
+    assert _quality_rank({"name": "Show.1080p.H.265.mkv"}, DEFAULT_QUALITY_ORDER) == 0
+    assert _quality_rank({"name": "Show.1080p.x264.mkv"}, DEFAULT_QUALITY_ORDER) == 1
+    assert _quality_rank({"name": "Show.1080p.WEB-DL.mkv"}, DEFAULT_QUALITY_ORDER) == 1
+    assert _quality_rank({"name": "Show.720p.mkv"}, DEFAULT_QUALITY_ORDER) == 2
+    assert _quality_rank({"name": "Show.4K.UHD.mkv"}, DEFAULT_QUALITY_ORDER) == 3
+    assert _quality_rank({"name": "Show.VR180.mp4"}, DEFAULT_QUALITY_ORDER) == 4
+    assert _quality_rank({"name": "Show.480p.mkv"}, DEFAULT_QUALITY_ORDER) == len(DEFAULT_QUALITY_ORDER)
+
+    # Custom tokens preserve exact substring matching
+    exact_order = ["remux", "bluray", "web-dl"]
+    assert _quality_rank({"name": "Movie.BluRay.1080p.mkv"}, exact_order) == 1
+    assert _quality_rank({"name": "Movie.Remux.2160p.mkv"}, exact_order) == 0

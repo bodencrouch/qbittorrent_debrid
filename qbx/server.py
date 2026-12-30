@@ -30,6 +30,7 @@ from .config import (
     DEFAULT_UPDATE_SOURCE_OWNER,
     DEFAULT_UPDATE_SOURCE_REPO,
     ConfigStore,
+    config_patch_is_interceptor_lifecycle,
     config_patch_is_soft,
 )
 from .contract import ContractReport, run_checks_async
@@ -38,6 +39,11 @@ from .debrid import DebridManager
 from .desktop import DesktopNotifier, send_desktop_notification, sync_tray_autostart
 from .update import check_for_update, list_releases, list_update_sources
 from .engine import Automation, Interceptor, match_torrent
+from .engine.webseed_proxy import (
+    Bep19ProxyServer,
+    register_bep19_routes,
+    resolve_proxy_bind,
+)
 from .engine.matcher import (
     TorrentFileEntry,
     find_matches_detailed,
@@ -52,6 +58,10 @@ from .storage import StorageService
 from . import qbt_proxy
 
 log = logging.getLogger("qbx.server")
+
+# Hard config save must not wait on a stuck qBittorrent call. Tests monkeypatch these.
+CONFIG_STOP_TIMEOUT = 5.0
+CONFIG_ACLOSE_TIMEOUT = 3.0
 
 CONTRACT_STALE_SEC = 60
 CONTRACT_NOTIFY_DEBOUNCE_SEC = 60
@@ -90,6 +100,7 @@ class AppState:
     contract_last_notified_status: str | None = None
     torrent_attention_cache: list | None = None
     torrent_attention_checked_at: float = 0.0
+    bep19_proxy: Bep19ProxyServer | None = None
 
     def storage_service(self) -> StorageService:
         if self.storage is None:
@@ -179,10 +190,18 @@ async def _torrent_attention(state: AppState) -> list | None:
     if (now - state.torrent_attention_checked_at) < TORRENT_ATTENTION_STALE_SEC:
         return state.torrent_attention_cache
 
-    try:
-        torrents = await state.qbt.torrents(filter="all")
-    except Exception:
-        log.debug("torrent attention poll failed", exc_info=True)
+    # Never torrents/info?filter=all — that serializes the whole library and
+    # has OOM'd qBittorrent. The interceptor snapshot is the same data the
+    # sync loop already maintains.
+    torrents: list | None = None
+    snap = getattr(state.interceptor, "_snapshot_torrents", None) if state.interceptor else None
+    if callable(snap):
+        try:
+            torrents = snap()
+        except Exception:
+            log.debug("torrent attention snapshot failed", exc_info=True)
+            return state.torrent_attention_cache
+    if torrents is None:
         return state.torrent_attention_cache
     state.torrent_attention_checked_at = now
     if not torrents:
@@ -267,8 +286,13 @@ def create_app(store: ConfigStore | None = None) -> FastAPI:
         )
         app.state.qbx.storage = StorageService(store, events)
         qbt_proxy.ensure_proxy_client(app)
+        qbt_prefs: dict | None = None
         try:
             await qbt.login()
+            try:
+                qbt_prefs = await qbt.preferences()
+            except Exception:
+                qbt_prefs = None
             if not store.config.matcher.folders:
                 paths = await _qbt_save_paths(qbt)
                 if paths:
@@ -281,6 +305,33 @@ def create_app(store: ConfigStore | None = None) -> FastAPI:
             report = await run_checks_async(store, qbt)
         except QbtError:
             report = await run_checks_async(store, None)
+        bind_host, bind_port, needs_dedicated = resolve_proxy_bind(
+            qbt_prefs,
+            default_host=store.config.server.host,
+            default_port=store.config.server.port,
+            proxy_port=store.config.interceptor.webseed_proxy_port,
+            fallback_interface=store.config.interceptor.webseed_proxy_interface,
+        )
+        interceptor.set_bep19_base_url(f"http://{bind_host}:{bind_port}")
+        if needs_dedicated and store.config.interceptor.webseed_proxy_enabled:
+            bep19_proxy = Bep19ProxyServer(
+                bind_host,
+                bind_port,
+                interceptor.webseed_proxy,
+                refresh_callback=interceptor.refresh_bep19_hash,
+                unlock_callback=interceptor.unlock_bep19_file,
+                anonymity_getter=lambda: store.config.anonymity,
+            )
+            try:
+                bep19_proxy.start()
+                app.state.qbx.bep19_proxy = bep19_proxy
+            except Exception:
+                log.warning(
+                    "failed to start dedicated BEP 19 proxy on %s:%d",
+                    bind_host,
+                    bind_port,
+                    exc_info=True,
+                )
         app.state.qbx.contract_report = report
         app.state.qbx.contract_checked_at = time.time()
         if report.status == "blocked":
@@ -304,6 +355,9 @@ def create_app(store: ConfigStore | None = None) -> FastAPI:
         try:
             yield
         finally:
+            bep19_proxy = getattr(app.state.qbx, "bep19_proxy", None)
+            if bep19_proxy is not None:
+                await bep19_proxy.stop()
             storage = getattr(app.state.qbx, "storage", None)
             if storage is not None:
                 await storage.stop()
@@ -314,6 +368,13 @@ def create_app(store: ConfigStore | None = None) -> FastAPI:
             await qbt_proxy.close_proxy_client(app)
 
     app = FastAPI(title="qbx", version=__version__, lifespan=lifespan)
+    register_bep19_routes(
+        app,
+        lambda: app.state.qbx.interceptor.webseed_proxy,
+        refresh_callback=lambda h: app.state.qbx.interceptor.refresh_bep19_hash(h),
+        unlock_callback=lambda h, entry: app.state.qbx.interceptor.unlock_bep19_file(h, entry),
+        anonymity_getter=lambda: app.state.qbx.store.config.anonymity,
+    )
     _register_routes(app)
     _register_webui(app)
     return app
@@ -347,6 +408,13 @@ def _register_webui(app: FastAPI) -> None:
         if not path.is_file():
             raise HTTPException(status_code=404, detail="inject stylesheet missing")
         return FileResponse(path, media_type="text/css")
+
+    @app.get("/qbx/qbt-props.js")
+    async def qbx_qbt_props_js():
+        path = WEB_DIR / "qbx-qbt-props.js"
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="property-tab script missing")
+        return FileResponse(path, media_type="application/javascript")
 
     @app.get("/qbt/{path:path}")
     async def qbt_static(request: Request, path: str):
@@ -416,6 +484,12 @@ def _enrich_torrent(t: dict, interceptor: Interceptor) -> dict:
     row = dict(t)
     row.update(overlay)
     return row
+
+
+def _snapshot_torrent_name(state: AppState, torrent_hash: str) -> str:
+    snap = getattr(state.interceptor, "_sync_torrents", {}) or {}
+    row = snap.get(torrent_hash) or snap.get(torrent_hash.lower()) or {}
+    return str(row.get("name") or "")
 
 
 def _register_routes(app: FastAPI) -> None:
@@ -641,25 +715,65 @@ def _register_routes(app: FastAPI) -> None:
         """
         state: AppState = request.app.state.qbx
 
+        def announce(label: str) -> None:
+            events = getattr(state, "events", None)
+            if events is not None:
+                events.emit("config.save", label)
+            logs = getattr(state, "logs", None)
+            if logs is not None:
+                logs.append(label, level="INFO", source="qbx.config")
+            log.info("config save: %s", label)
+
+        async def step(label: str, coro, timeout: float = CONFIG_STOP_TIMEOUT) -> None:
+            announce(label)
+            await asyncio.sleep(0)
+            try:
+                await asyncio.wait_for(coro, timeout=timeout)
+            except asyncio.TimeoutError:
+                announce(f"{label} — timed out after {int(timeout)}s, continuing")
+                log.warning("config save step timed out: %s", label)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                announce(f"{label} — {exc}")
+                log.warning("config save step failed: %s: %s", label, exc)
+
         soft = config_patch_is_soft(patch)
+        lifecycle = config_patch_is_interceptor_lifecycle(patch)
+        announce("Writing config to disk")
+        await asyncio.sleep(0)
         cfg = state.store.update(patch)
         state.notifier.configure(cfg.desktop.notifications, cfg.desktop.notify_kinds)
         if soft:
+            announce("Saved (no qBittorrent restart needed)")
+            return state.store.redacted()
+        if lifecycle:
+            if cfg.interceptor.enabled and (state.debrid.enabled or cfg.interceptor.manage_without_debrid):
+                announce("Starting interceptor")
+                state.interceptor.start()
+            else:
+                await step("Stopping interceptor", state.interceptor.stop())
+            announce("Saved interceptor enabled/disabled")
             return state.store.redacted()
 
-        await state.interceptor.stop()
-        await state.automation.stop()
+        await step("Stopping interceptor", state.interceptor.stop())
+        await step("Stopping folder automation", state.automation.stop())
         old_qbt = state.qbt
         state.qbt = QbtClient(cfg.qbt)
-        await old_qbt.aclose()
+        await step("Closing old qBittorrent client", old_qbt.aclose(), CONFIG_ACLOSE_TIMEOUT)
+        announce("Reloading debrid providers")
+        await asyncio.sleep(0)
         state.debrid.reload(cfg)
         state.interceptor.rebind(state.qbt, state.debrid)
         state.automation.rebind(state.qbt)
         state.automation.set_policy_runner(state.interceptor.scan_once)
         if cfg.interceptor.enabled and (state.debrid.enabled or cfg.interceptor.manage_without_debrid):
+            announce("Starting interceptor")
             state.interceptor.start()
         if cfg.automation.watch_folders:
+            announce("Starting folder automation")
             state.automation.start()
+        announce("Save complete")
         return state.store.redacted()
 
     @app.post("/api/qbt/test")
@@ -703,6 +817,16 @@ def _register_routes(app: FastAPI) -> None:
             api_limit = max(1, min(raw_limit, 50_000))
             display_limit = api_limit
         offset = max(0, int(offset or 0))
+        if filter:
+            filter = {
+                "stalledDL": "stalled_downloading",
+                "stalledUP": "stalled_uploading",
+                "queuedDL": "downloading",
+                "pausedDL": "stopped",
+                "pausedUP": "stopped",
+                "stoppedDL": "stopped",
+                "stoppedUP": "stopped",
+            }.get(filter, filter)
         try:
             rows = await state.qbt.torrents(
                 category=category,
@@ -751,8 +875,9 @@ def _register_routes(app: FastAPI) -> None:
     @app.post("/api/torrents/{torrent_hash}/intercept", dependencies=[guard])
     async def torrent_intercept(request: Request, torrent_hash: str, body: dict | None = None):
         state: AppState = request.app.state.qbx
+        provider = str((body or {}).get("provider") or "").strip() or None
         try:
-            return await state.interceptor.force_intercept(torrent_hash)
+            return await state.interceptor.force_intercept(torrent_hash, provider=provider)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except QbtError as exc:
@@ -918,6 +1043,143 @@ def _register_routes(app: FastAPI) -> None:
         except QbtError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+    @app.get("/api/torrents/{torrent_hash}/qbx", dependencies=[guard])
+    async def torrent_qbx_overlay(request: Request, torrent_hash: str):
+        """Cheap live overlay — no properties/webseeds fetch."""
+        state: AppState = request.app.state.qbx
+        overlay = state.interceptor.overlay_for(torrent_hash)
+        return {
+            "hash": torrent_hash,
+            "name": _snapshot_torrent_name(state, torrent_hash),
+            **overlay,
+        }
+
+    @app.get("/api/torrents/{torrent_hash}/debrid-status", dependencies=[guard])
+    async def torrent_debrid_status(request: Request, torrent_hash: str):
+        """Live per-provider presence for this info hash. Never add a magnet."""
+        state: AppState = request.app.state.qbx
+        overlay = state.interceptor.overlay_for(torrent_hash)
+        lookups = await state.debrid.lookup_hash(torrent_hash)
+        by_name = {str(row.get("provider")): row for row in lookups}
+        providers = []
+        for pc in sorted(state.store.config.providers, key=lambda p: p.priority):
+            row = by_name.get(pc.name) or {}
+            if not pc.enabled or not pc.api_key:
+                providers.append({
+                    "provider": pc.name,
+                    "enabled": False,
+                    "present": False,
+                    "state": "disabled",
+                    "error": "",
+                    "progress": 0.0,
+                    "torrent_id": "",
+                    "filename": "",
+                    "files": 0,
+                    "priority": pc.priority,
+                    "has_key": bool(pc.api_key),
+                })
+                continue
+            providers.append({
+                "provider": pc.name,
+                "enabled": True,
+                "present": bool(row.get("present")),
+                "state": row.get("state") or "absent",
+                "error": row.get("error") or "",
+                "progress": float(row.get("progress") or 0),
+                "torrent_id": row.get("torrent_id") or "",
+                "filename": row.get("filename") or "",
+                "files": int(row.get("files") or 0),
+                "priority": pc.priority,
+                "has_key": True,
+            })
+        return {
+            "hash": torrent_hash,
+            "name": _snapshot_torrent_name(state, torrent_hash),
+            "overlay": overlay,
+            "providers": providers,
+        }
+
+    @app.get("/api/torrents/{torrent_hash}/webseeds/health", dependencies=[guard])
+    async def torrent_webseeds_health(request: Request, torrent_hash: str):
+        state: AppState = request.app.state.qbx
+        try:
+            rows = await state.qbt.webseeds(torrent_hash)
+        except QbtError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        urls = [str(item.get("url") or "") for item in rows if item.get("url")]
+        probed = await state.interceptor.probe_webseed_urls(urls[:40])
+        return {"hash": torrent_hash, "sources": probed, "checked_at": time.time()}
+
+    @app.post("/api/torrents/{torrent_hash}/webseeds/refresh", dependencies=[guard])
+    async def torrent_webseeds_refresh(request: Request, torrent_hash: str, body: dict | None = None):
+        """Inject fresh URLs from a provider that already has this hash. Never add_magnet."""
+        state: AppState = request.app.state.qbx
+        provider = str((body or {}).get("provider") or "").strip() or None
+        lookup = getattr(state.debrid, "refresh_existing", None)
+        if not callable(lookup):
+            raise HTTPException(status_code=400, detail="debrid refresh is unavailable")
+        try:
+            wanted = await state.interceptor._wanted_files(torrent_hash)
+            result = await lookup(torrent_hash, wanted_files=wanted, prefer=provider, fallback=provider is None)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if result is None or not getattr(result, "files", None):
+            return {"ok": False, "reason": "not_cached", "hash": torrent_hash, "provider": provider}
+        urls = list(dict.fromkeys(f.url for f in result.files if f.url))
+        if not urls:
+            return {"ok": False, "reason": "no_urls", "hash": torrent_hash, "provider": result.provider}
+        try:
+            await state.qbt.add_webseeds(torrent_hash, urls)
+        except QbtError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        state.events.emit(
+            "webseed.refresh",
+            f"Refreshed {len(urls)} HTTP source(s) via {result.provider}",
+            hash=torrent_hash,
+            provider=result.provider,
+            added=len(urls),
+            source="ui",
+        )
+        return {
+            "ok": True,
+            "hash": torrent_hash,
+            "provider": result.provider,
+            "added": len(urls),
+            "webseeds": await state.qbt.webseeds(torrent_hash),
+        }
+
+    @app.get("/api/torrents/{torrent_hash}/file-locations", dependencies=[guard])
+    async def torrent_file_locations(request: Request, torrent_hash: str):
+        state: AppState = request.app.state.qbx
+        try:
+            files = await state.qbt.files(torrent_hash)
+            rows = await state.qbt.torrents(hashes=torrent_hash)
+        except QbtError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        save_path = str((rows[0] if rows else {}).get("save_path") or "")
+        locations = state.interceptor.cross_link.file_locations(
+            torrent_hash,
+            files,
+            save_path=save_path,
+            name_lookup=lambda h: _snapshot_torrent_name(state, h),
+        )
+        return {"hash": torrent_hash, "files": locations}
+
+    @app.get("/api/events/recent", dependencies=[guard])
+    async def events_recent(request: Request, hash: str | None = None, since: int = 0):
+        state: AppState = request.app.state.qbx
+        items = state.events.history_since(int(since or 0))
+        if hash:
+            wanted = hash.lower()
+            items = [
+                e for e in items
+                if str(e.get("hash") or "").lower() == wanted
+            ]
+        return {
+            "events": items[-80:],
+            "last_event_id": state.events.last_event_id,
+        }
+
     @app.post("/api/torrents/{torrent_hash}/tags", dependencies=[guard])
     async def torrent_tags(request: Request, torrent_hash: str, body: dict):
         state: AppState = request.app.state.qbx
@@ -935,6 +1197,59 @@ def _register_routes(app: FastAPI) -> None:
         except QbtError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {"ok": True, "hash": torrent_hash, "added": add, "removed": remove}
+
+    @app.get("/api/crosslink/status", dependencies=[guard])
+    async def crosslink_status(request: Request):
+        state: AppState = request.app.state.qbx
+        return state.interceptor.cross_link.status()
+
+    @app.post("/api/crosslink/sweep", dependencies=[guard])
+    async def crosslink_sweep(request: Request):
+        state: AppState = request.app.state.qbx
+        torrents: list[dict] | None = None
+        if state.interceptor and state.interceptor._snapshot_ready():
+            torrents = state.interceptor._snapshot_torrents()
+        if torrents is None:
+            try:
+                torrents = await state.qbt.torrents()
+            except QbtError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return await state.interceptor.cross_link.sweep(torrents, full=True)
+
+    @app.post("/api/torrents/{torrent_hash}/locate-links", dependencies=[guard])
+    async def torrent_locate_links(request: Request, torrent_hash: str):
+        """Find complete on-disk copies for this torrent's wanted files."""
+        state: AppState = request.app.state.qbx
+        try:
+            result = await state.interceptor.cross_link.locate_candidates(torrent_hash)
+        except QbtError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if result.get("reason") == "torrent_not_found":
+            raise HTTPException(status_code=404, detail="torrent not found")
+        return result
+
+    @app.post("/api/torrents/{torrent_hash}/apply-link", dependencies=[guard])
+    async def torrent_apply_link(request: Request, torrent_hash: str, body: dict):
+        """Hardlink a complete on-disk copy into this torrent (write-safe flow)."""
+        state: AppState = request.app.state.qbx
+        await _require_contract_ok(state)
+        raw_index = (body or {}).get("file_index")
+        source_path = str((body or {}).get("source_path") or "").strip()
+        if raw_index is None or not source_path:
+            raise HTTPException(status_code=400, detail="file_index and source_path required")
+        try:
+            file_index = int(raw_index)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="file_index must be an integer")
+        try:
+            return await state.interceptor.cross_link.link_file(
+                target_hash=torrent_hash,
+                target_index=file_index,
+                source_path=source_path,
+                trigger="manual",
+            )
+        except QbtError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.get("/api/qbt/torrents/{torrent_hash}/files", dependencies=[guard])
     async def qbt_torrent_files(request: Request, torrent_hash: str):
@@ -1123,11 +1438,14 @@ def _register_routes(app: FastAPI) -> None:
         """Get all qBittorrent categories."""
         state: AppState = request.app.state.qbx
         try:
-            torrents = await state.qbt.get_torrents()
-            categories = sorted(set(t.category for t in torrents if t.category))
-            return {"categories": categories}
+            cats = await state.qbt.categories()
         except QbtError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if isinstance(cats, dict):
+            names = sorted(str(name) for name in cats.keys() if name)
+        else:
+            names = []
+        return {"categories": names}
 
     @app.get("/api/qbt/save-paths")
     async def qbt_save_paths(request: Request):
@@ -1291,6 +1609,29 @@ def _register_routes(app: FastAPI) -> None:
             raise HTTPException(status_code=code, detail=result.get("reason") or "reveal_failed")
         return result
 
+    @app.get("/api/webseed-proxy/status", dependencies=[guard])
+    async def webseed_proxy_status(request: Request):
+        state: AppState = request.app.state.qbx
+        proxy = getattr(state, "bep19_proxy", None)
+        return {
+            "enabled": bool(state.store.config.interceptor.webseed_proxy_enabled),
+            "base_url": state.interceptor.bep19_base_url(),
+            "dedicated_server": bool(proxy and proxy.running),
+            **state.interceptor.webseed_proxy.status(),
+        }
+
+    @app.post("/api/webseed-proxy/repair", dependencies=[guard])
+    async def webseed_proxy_repair(request: Request):
+        state: AppState = request.app.state.qbx
+        if state.interceptor._snapshot_ready():
+            torrents = state.interceptor._snapshot_torrents()
+        else:
+            try:
+                torrents = await state.qbt.torrents()
+            except QbtError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return await state.interceptor.repair_raw_multifile_webseeds(torrents)
+
     @app.post("/api/automation/scan", dependencies=[guard])
     async def automation_scan(request: Request):
         state: AppState = request.app.state.qbx
@@ -1333,7 +1674,11 @@ def _register_routes(app: FastAPI) -> None:
             finally:
                 bus.unsubscribe(queue)
 
-        return StreamingResponse(gen(), media_type="text/event-stream")
+        return StreamingResponse(
+            gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.get("/api/logs")
     async def logs_stream(request: Request):
@@ -1375,7 +1720,11 @@ def _register_routes(app: FastAPI) -> None:
             finally:
                 buf.unsubscribe(queue)
 
-        return StreamingResponse(gen(), media_type="text/event-stream")
+        return StreamingResponse(
+            gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
 
 async def _resolve_magnet(

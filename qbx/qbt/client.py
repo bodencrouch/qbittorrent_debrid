@@ -53,7 +53,10 @@ class QbtClient:
         self._webseed_supported: bool | None = None
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        try:
+            await asyncio.wait_for(self._client.aclose(), timeout=2.0)
+        except (asyncio.TimeoutError, Exception):
+            log.debug("qBittorrent client close skipped")
 
     # -- auth --------------------------------------------------------------
 
@@ -392,9 +395,13 @@ class QbtClient:
             while len(parts) < 2:
                 parts = (*parts, 0)
             self._webseed_supported = parts >= _MIN_WEBSEED_WEBAPI
-        except (QbtError, ValueError, TypeError):
+            return self._webseed_supported
+        except QbtError:
+            # Transient connectivity/timeout error — do not poison the cached flag.
+            return False
+        except (ValueError, TypeError):
             self._webseed_supported = False
-        return self._webseed_supported
+            return False
 
     async def require_webseeds(self) -> None:
         if not await self.supports_webseeds():
@@ -499,7 +506,12 @@ def _torrent_add_fields(
     save_path: str | None,
     tags: str | None,
 ) -> dict[str, Any]:
-    data: dict[str, Any] = {"paused": "true" if paused else "false"}
+    data: dict[str, Any] = {
+        # qBittorrent 5.2+ torrents/add field is `stopped`; `paused` is kept
+        # as a second key for older 5.x / 4.x builds that still read it.
+        "stopped": "true" if paused else "false",
+        "paused": "true" if paused else "false",
+    }
     if category:
         data["category"] = category
     if save_path:
