@@ -528,6 +528,9 @@ async def test_interceptor_metadata_handoff_before_webseeds(tmp_path, monkeypatc
                 files=[ReadyFile(name="file.mkv", size=1, url="https://example.invalid/file.mkv")],
             )
 
+        async def refresh(self, magnet, info_hash, **kwargs):
+            return await self.resolve(magnet, **kwargs)
+
     async def fake_fetch(*a, **k):
         return content, h
 

@@ -24,7 +24,7 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 from fastapi import Request, Response
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 
 log = logging.getLogger("qbx.qbt_proxy")
 
@@ -33,6 +33,9 @@ PRIVATE = WEB_DIR / "private"
 PUBLIC = WEB_DIR / "public"
 
 _CACHE_ID = hashlib.sha1(str(time.time()).encode()).hexdigest()[:10]
+
+# Processed HTML/JS/CSS keyed by (path, mtime, inject flag, bootstrap).
+_STATIC_CACHE: dict[tuple, tuple[float, str, str]] = {}
 
 # Same pattern qBittorrent's WebApplication uses.
 _TR_RE = re.compile(
@@ -82,7 +85,12 @@ def _rewrite_set_cookie(value: str, *, cookie_path: str = "/") -> str:
 
 
 async def proxy_qbt_api(request: Request, upstream_base: str, subpath: str) -> Response:
-    """Forward a request to qBittorrent ``/api/v2/{subpath}``."""
+    """Forward a request to qBittorrent ``/api/v2/{subpath}``.
+
+    Responses are streamed. Buffering ``sync/maindata`` for a large library
+    used to pin the WebUI until the whole JSON was in RAM twice, which made
+    every toolbar click look dead (the in-flight sync dropped the refresh).
+    """
     base = upstream_base.rstrip("/") + "/"
     url = urljoin(base, f"api/v2/{subpath.lstrip('/')}")
     if request.url.query:
@@ -105,17 +113,19 @@ async def proxy_qbt_api(request: Request, upstream_base: str, subpath: str) -> R
     # qBittorrent CSRF: Referer must match the WebUI origin (port 8084 here).
     headers["Referer"] = upstream_origin + "/"
     headers["Origin"] = upstream_origin
+    if request.cookies:
+        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in request.cookies.items())
 
     body = await request.body()
     client: httpx.AsyncClient = request.app.state.qbx_proxy_client
     try:
-        upstream_resp = await client.request(
+        req = client.build_request(
             request.method,
             url,
             content=body if body else None,
             headers=headers,
-            cookies=dict(request.cookies),
         )
+        upstream_resp = await client.send(req, stream=True)
     except httpx.RequestError as exc:
         log.warning("qBittorrent proxy error: %s", exc)
         return Response(content=f"qBittorrent unreachable: {exc}", status_code=502)
@@ -131,13 +141,20 @@ async def proxy_qbt_api(request: Request, upstream_base: str, subpath: str) -> R
         k: v for k, v in upstream_resp.headers.items()
         if k.lower() not in excluded
     }
-    response = Response(
-        content=upstream_resp.content,
+
+    async def _body():
+        try:
+            async for chunk in upstream_resp.aiter_bytes(64 * 1024):
+                yield chunk
+        finally:
+            await upstream_resp.aclose()
+
+    response = StreamingResponse(
+        _body(),
         status_code=upstream_resp.status_code,
         headers=out_headers,
         media_type=upstream_resp.headers.get("content-type"),
     )
-    # httpx merges set-cookie; use raw list from headers.
     for cookie in upstream_resp.headers.get_list("set-cookie"):
         response.headers.append("set-cookie", _rewrite_set_cookie(cookie, cookie_path="/"))
     return response
@@ -158,6 +175,7 @@ def _inject_tags(bootstrap: dict | None) -> str:
         payload = json.dumps(bootstrap).replace("<", "\\u003c")
         tags.append(f'<script id="qbx-bootstrap" type="application/json">{payload}</script>')
     tags.append(f'<script src="/qbx/inject.js?v={cache}" defer></script>')
+    tags.append(f'<script src="/qbx/qbt-props.js?v={cache}" defer></script>')
     return "\n".join(tags)
 
 
@@ -168,6 +186,25 @@ def serve_webui_file(
     bootstrap: dict | None = None,
 ) -> Response:
     if path.suffix.lower() in {".html", ".htm", ".js", ".css"}:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        cache_key = (
+            str(path),
+            mtime,
+            _CACHE_ID,
+            inject_qbx,
+            path.name,
+            json.dumps(bootstrap, sort_keys=True) if bootstrap else "",
+        )
+        cached = _STATIC_CACHE.get(cache_key)
+        if cached is not None:
+            processed, media = cached[1], cached[2]
+            if path.suffix.lower() in {".html", ".htm"}:
+                return HTMLResponse(processed)
+            return Response(content=processed, media_type=media)
+
         raw = path.read_text(encoding="utf-8", errors="replace")
         processed = _subst(raw)
         if path.suffix.lower() in {".html", ".htm"} and inject_qbx and path.name == "index.html" and "</body>" in processed:
@@ -192,9 +229,13 @@ def serve_webui_file(
             # never got assigned, so its context menu never attached either.
             tags = _inject_tags(bootstrap)
             processed = processed.replace("</body>", f"{tags}\n</body>", 1)
+        media = _media_type(path)
+        if len(_STATIC_CACHE) > 256:
+            _STATIC_CACHE.clear()
+        _STATIC_CACHE[cache_key] = (mtime, processed, media)
         if path.suffix.lower() in {".html", ".htm"}:
             return HTMLResponse(processed)
-        return Response(content=processed, media_type=_media_type(path))
+        return Response(content=processed, media_type=media)
     return FileResponse(path)
 
 
@@ -212,7 +253,7 @@ def _media_type(path: Path) -> str:
 def ensure_proxy_client(app) -> None:
     if getattr(app.state, "qbx_proxy_client", None) is None:
         app.state.qbx_proxy_client = httpx.AsyncClient(
-            timeout=60.0,
+            timeout=httpx.Timeout(120.0, connect=10.0),
             follow_redirects=False,
             verify=False,
         )

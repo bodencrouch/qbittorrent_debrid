@@ -15,6 +15,7 @@ WITH_DESKTOP=1
 WITH_SERVICE=0
 WITH_BIN_LINKS=1
 WITH_KICKOFF_PIN=1
+OVERWRITE=0
 
 # Prefer an explicit PYTHON, then a known-good 3.10–3.13, then python3.
 if [[ -z "${PYTHON:-}" ]]; then
@@ -51,6 +52,7 @@ Options:
   --no-desktop         Skip desktop entry
   --no-kickoff-pin     Skip Plasma Kickoff favorites pin
   --service            Install/refresh user systemd unit
+  --overwrite          Recreate the venv and force-reinstall the package
   --no-bin-links       Skip ~/.local/bin symlinks
   -h, --help           Show this help
 USAGE
@@ -76,6 +78,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --service)
       WITH_SERVICE=1
+      shift
+      ;;
+    --overwrite)
+      OVERWRITE=1
       shift
       ;;
     --no-bin-links)
@@ -125,6 +131,11 @@ if [[ ! -f "${ROOT}/qbx/web/matcher/dist/index.html" ]]; then
   exit 1
 fi
 
+if systemctl --user is-active --quiet qbx.service 2>/dev/null; then
+  echo "Stopping qbx.service ..."
+  systemctl --user stop qbx.service || true
+fi
+
 mkdir -p "$INSTALL_DIR"
 RSYNC_EXCLUDES=(
   --exclude '.git/'
@@ -143,6 +154,11 @@ RSYNC_EXCLUDES=(
 )
 rsync -a --delete "${RSYNC_EXCLUDES[@]}" "${ROOT}/" "${INSTALL_DIR}/"
 
+if [[ "$OVERWRITE" -eq 1 && -d "${INSTALL_DIR}/venv" ]]; then
+  echo "Removing existing venv for a clean overwrite ..."
+  rm -rf "${INSTALL_DIR}/venv"
+fi
+
 # Preserve a stable venv inside the install tree
 if [[ ! -x "${INSTALL_DIR}/venv/bin/python" ]]; then
   echo "Creating virtualenv in ${INSTALL_DIR}/venv ..."
@@ -152,7 +168,11 @@ fi
 source "${INSTALL_DIR}/venv/bin/activate"
 python -m pip install --quiet --upgrade pip
 echo "Installing qbx into venv ..."
-python -m pip install --quiet "${INSTALL_DIR}"
+if [[ "$OVERWRITE" -eq 1 ]]; then
+  python -m pip install --quiet --force-reinstall --no-cache-dir "${INSTALL_DIR}"
+else
+  python -m pip install --quiet "${INSTALL_DIR}"
+fi
 
 # The daemon imports qbx from the venv; verify the shell shipped inside it.
 # Run from / so cwd cannot shadow site-packages with a workspace checkout.
@@ -330,7 +350,11 @@ WantedBy=default.target
 SERVICE
   if systemctl --user daemon-reload >/dev/null 2>&1; then
     echo "Installed ${SERVICE_FILE}"
-    echo "Enable with: systemctl --user enable --now qbx.service"
+    if systemctl --user enable --now qbx.service >/dev/null 2>&1; then
+      echo "Started qbx.service"
+    else
+      echo "Enable with: systemctl --user enable --now qbx.service"
+    fi
   else
     echo "Installed ${SERVICE_FILE} (reload later with: systemctl --user daemon-reload)"
   fi

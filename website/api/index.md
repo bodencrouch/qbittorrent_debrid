@@ -20,6 +20,16 @@ Default base: `http://127.0.0.1:8484`. If `server.api_token` is set, send `X-API
 | GET | `/api/events` | SSE event stream |
 | GET | `/api/logs` | SSE log stream |
 
+## Cross-torrent linking
+
+| Method | Path | Notes |
+|--------|------|--------|
+| GET | `/api/crosslink/status` | Enabled flag, min size, per-pass budget, recorded links, audit tail |
+| POST | `/api/torrents/{hash}/locate-links` | Complete on-disk copies matching this torrent's wanted files (404 if the torrent is unknown) |
+| POST | `/api/torrents/{hash}/apply-link` | `{ "file_index": int, "source_path": str }` — hardlink that copy in (400 on a missing or non-integer field; 409 if the contract is blocked) |
+
+`apply-link` returns `{ "ok", "reason", "target_hash", "target_index", … }` and does not raise for per-target conditions. Read `reason` to see what happened: `linked`, `target_partial`, `exdev`, `recheck_unconfirmed`, `already_linked`, `source_size_mismatch`, and similar. `recheck_unconfirmed` means the link was made but the recheck did not confirm the file, so the torrent was left stopped.
+
 ## Storage (duplicate & hardlink manager)
 
 | Method | Path | Notes |

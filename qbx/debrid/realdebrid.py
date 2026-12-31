@@ -11,6 +11,7 @@ Flow for a magnet:
 from __future__ import annotations
 
 import logging
+import time
 
 from ..anonymity import scrub_magnet
 from ..config import AnonymityConfig
@@ -27,6 +28,7 @@ from .base import (
 log = logging.getLogger("qbx.debrid.rd")
 
 BASE = "https://api.real-debrid.com/rest/1.0"
+_FIND_READY_LIST_TTL = 60.0
 
 # Map RD status strings onto our normalized state vocabulary.
 _STATE_MAP = {
@@ -50,6 +52,7 @@ class RealDebrid(DebridProvider):
     def __init__(self, api_key: str, anonymity: AnonymityConfig) -> None:
         super().__init__(api_key, anonymity)
         self._headers = {"Authorization": f"Bearer {self.api_key}"}
+        self._ready_list_cache: tuple[float, object] | None = None
 
     async def _call(self, method: str, path: str, *, data: dict | None = None) -> object:
         async with self._client() as client:
@@ -95,27 +98,34 @@ class RealDebrid(DebridProvider):
         Falls back to ``files=all`` when no wanted list is given or when
         matching against RD's file listing fails (empty listing right after
         a magnet add, API error, or nothing matched) — logged either way.
+        Already-downloaded account torrents skip ``selectFiles`` entirely;
+        RD rejects that call unless status is ``waiting_files_selection``.
         """
-        if not wanted:
-            await self.select_all(torrent_id)
-            return
-        ids: list[str] = []
+        info: dict | None = None
         try:
-            info = await self._call("GET", f"/torrents/info/{torrent_id}")
-            files = info.get("files") if isinstance(info, dict) else None
-            for f in files or []:
-                if not isinstance(f, dict) or f.get("id") is None:
-                    continue
-                if matches_wanted(str(f.get("path") or ""), int(f.get("bytes") or 0), wanted):
-                    ids.append(str(f["id"]))
+            raw = await self._call("GET", f"/torrents/info/{torrent_id}")
+            info = raw if isinstance(raw, dict) else None
         except DebridError as exc:
             log.warning(
                 "RD per-file selection lookup failed for %s (%s); falling back to files=all",
                 torrent_id,
                 exc,
             )
+            if wanted:
+                await self.select_all(torrent_id)
+                return
+        if info and info.get("status") in {"downloaded", "uploading"}:
+            return
+        if not wanted:
             await self.select_all(torrent_id)
             return
+        ids: list[str] = []
+        files = info.get("files") if info else None
+        for f in files or []:
+            if not isinstance(f, dict) or f.get("id") is None:
+                continue
+            if matches_wanted(str(f.get("path") or ""), int(f.get("bytes") or 0), wanted):
+                ids.append(str(f["id"]))
         if not ids:
             log.warning(
                 "RD per-file selection matched none of %d wanted file(s) for %s; "
@@ -160,7 +170,13 @@ class RealDebrid(DebridProvider):
         )
 
     async def find_ready(self, info_hash: str) -> DebridStatus | None:
-        torrents = await self._call("GET", "/torrents?limit=5000")
+        now = time.time()
+        cached = self._ready_list_cache
+        if cached is not None and now - cached[0] < _FIND_READY_LIST_TTL:
+            torrents = cached[1]
+        else:
+            torrents = await self._call("GET", "/torrents?limit=5000")
+            self._ready_list_cache = (now, torrents)
         if not isinstance(torrents, list):
             return None
         wanted = info_hash.lower()
@@ -171,6 +187,29 @@ class RealDebrid(DebridProvider):
                 and torrent.get("status") == "downloaded"
             ):
                 return await self.status(str(torrent["id"]))
+        return None
+
+    async def find_any(self, info_hash: str) -> DebridStatus | None:
+        torrents = await self._call("GET", "/torrents?limit=5000")
+        self._ready_list_cache = (time.time(), torrents)
+        if not isinstance(torrents, list):
+            return None
+        wanted = info_hash.lower()
+        for torrent in torrents:
+            if not isinstance(torrent, dict):
+                continue
+            if str(torrent.get("hash") or "").lower() != wanted:
+                continue
+            status = str(torrent.get("status") or "")
+            state = _STATE_MAP.get(status, TorrentState.UNKNOWN)
+            return DebridStatus(
+                provider=self.name,
+                torrent_id=str(torrent.get("id") or ""),
+                state=state,
+                progress=float(torrent.get("progress") or 0),
+                files=[],
+                raw=torrent,
+            )
         return None
 
     async def unrestrict(self, link: str) -> str:

@@ -8,7 +8,9 @@ Secrets in `config.toml` are encrypted. Prefer the Control Shell **Settings** di
 
 **Settings apply contracts:** Connection / Providers / Anonymity → Save (rebind). Interceptor knobs / Matcher / Application prefs → immediate (soft path; no daemon tear-down). Tray autostart → dedicated OS sync endpoint.
 
-Main sections: `qbt`, `providers`, `interceptor`, `matcher`, `content_dupes`, `anonymity`, `updates`, `desktop`, `server`.
+Main sections: `qbt`, `providers`, `interceptor`, `matcher`, `content_dupes`, `cross_link`, `arr`, `anonymity`, `updates`, `desktop`, `server`.
+
+Per-key defaults and every `interceptor` / `cross_link` knob are documented in [`docs/CONFIGURATION.md`](https://github.com/bodencrouch/qbittorrent_debrid/blob/main/docs/CONFIGURATION.md).
 
 ## `content_dupes` — Storage surface
 

@@ -150,11 +150,11 @@ class FakeDebrid:
 
     async def refresh(self, magnet, info_hash, **kwargs):
         self.refreshed.append((magnet, info_hash))
-        return ReadyFileResult(
-            provider="fake",
-            torrent_id="tid",
-            files=[ReadyFile(name="file.mkv", size=1, url="https://fresh.invalid/file.mkv")],
-        )
+        return await self.resolve(magnet, **kwargs)
+
+    async def refresh_existing(self, info_hash, **kwargs):
+        self.refreshed.append((f"magnet:?xt=urn:btih:{info_hash}", info_hash))
+        return await self.resolve(f"magnet:?xt=urn:btih:{info_hash}", **kwargs)
 
     async def cache_magnet(self, magnet, **kwargs):
         self.resolved.append(magnet)
@@ -222,7 +222,7 @@ async def test_recovers_missing_files_and_expired_webseeds(tmp_path):
     assert qbt.calls.count(("top_priority", ["abc"])) == 1
     assert debrid.refreshed == [("magnet:?xt=urn:btih:abc", "abc")]
     assert ("remove_webseeds", "abc", [failed]) in qbt.calls
-    assert ("add_webseeds", "abc", ["https://fresh.invalid/file.mkv"]) in qbt.calls
+    assert ("add_webseeds", "abc", ["https://example.invalid/file.mkv"]) in qbt.calls
     assert ("resume", ["abc"]) in qbt.calls
     assert {event["kind"] for event in events.history} >= {
         "qbt.missing_files.recover",
@@ -266,9 +266,10 @@ async def test_proactively_refreshes_dead_webseed_on_stalled_torrent_without_new
 
     await interceptor._check_stale_webseeds(qbt._torrents)
 
-    assert debrid.refreshed == [("magnet:?xt=urn:btih:stalled", "stalled")]
+    assert debrid.refreshed == []
     assert ("remove_webseeds", "stalled", [dead]) in qbt.calls
-    assert ("add_webseeds", "stalled", ["https://fresh.invalid/file.mkv"]) in qbt.calls
+    assert not any(call[0] == "add_webseeds" for call in qbt.calls)
+    assert qbt._webseeds["stalled"] == [alive]
 
     # Cooldown: calling again immediately must not re-check or re-refresh.
     debrid.refreshed.clear()
@@ -276,6 +277,155 @@ async def test_proactively_refreshes_dead_webseed_on_stalled_torrent_without_new
     await interceptor._check_stale_webseeds(qbt._torrents)
     assert debrid.refreshed == []
     assert not any(call[0] == "webseeds" for call in qbt.calls)
+
+
+async def test_stale_webseed_refresh_when_no_live_debrid_url_remains(tmp_path, monkeypatch):
+    store = ConfigStore(tmp_path)
+    qbt = FakeQbt([
+        torrent("stalled", "Movie", state="stalledDL", tags="qbx-webseed"),
+    ])
+    dead = "https://chi9-4.download.real-debrid.com/d/DEAD123/result.mp4/"
+    stale_http = "https://old.invalid/file.mkv"
+    qbt._webseeds["stalled"] = [dead, stale_http]
+    debrid = FakeDebrid()
+    interceptor = Interceptor(store, qbt, debrid)
+
+    class FakeResp:
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def head(self, url):
+            return FakeResp(404)
+
+    monkeypatch.setattr(interceptor_mod.httpx, "AsyncClient", lambda **kw: FakeClient())
+
+    stats = await interceptor._check_stale_webseeds(qbt._torrents)
+    assert stats["injected"] == 1
+    assert debrid.refreshed == [("magnet:?xt=urn:btih:stalled", "stalled")]
+    assert ("remove_webseeds", "stalled", [dead, stale_http]) in qbt.calls or (
+        ("remove_webseeds", "stalled", [stale_http, dead]) in qbt.calls
+    )
+    assert ("add_webseeds", "stalled", ["https://example.invalid/file.mkv"]) in qbt.calls
+
+
+async def test_ensure_skips_stopped_error_and_queued(tmp_path, monkeypatch):
+    store = ConfigStore(tmp_path)
+    qbt = FakeQbt([
+        torrent("stopped", "Stopped", state="stoppedDL"),
+        torrent("paused", "Paused", state="pausedUP"),
+        torrent("err", "Error", state="error"),
+        torrent("queued", "Queued", state="queuedDL"),
+        torrent("active", "Active", state="downloading", dlspeed=1),
+    ])
+    qbt._webseeds["active"] = ["https://old.invalid/gone.mkv"]
+    debrid = FakeDebrid()
+    interceptor = Interceptor(store, qbt, debrid)
+
+    class FakeResp:
+        status_code = 404
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def head(self, url):
+            return FakeResp()
+
+    monkeypatch.setattr(interceptor_mod.httpx, "AsyncClient", lambda **kw: FakeClient())
+
+    stats = await interceptor._check_stale_webseeds(qbt._torrents, force=True, budget=20)
+    hashes_checked = [c[1] for c in qbt.calls if c[0] == "webseeds"]
+    assert hashes_checked == ["active"]
+    assert stats["checked"] == 1
+    assert debrid.refreshed == [("magnet:?xt=urn:btih:active", "active")]
+
+
+async def test_force_injects_debrid_when_active_torrent_has_no_webseeds(tmp_path):
+    store = ConfigStore(tmp_path)
+    qbt = FakeQbt([torrent("dl", "Downloading", state="downloading", dlspeed=1)])
+    debrid = FakeDebrid()
+    interceptor = Interceptor(store, qbt, debrid)
+
+    stats = await interceptor._check_stale_webseeds(qbt._torrents, force=True, budget=5)
+    assert stats["injected"] == 1
+    assert debrid.refreshed == [("magnet:?xt=urn:btih:dl", "dl")]
+    assert ("add_webseeds", "dl", ["https://example.invalid/file.mkv"]) in qbt.calls
+
+
+async def test_periodic_ensure_does_not_inject_untagged_torrents_without_sources(
+    tmp_path,
+):
+    store = ConfigStore(tmp_path)
+    qbt = FakeQbt([torrent("dl", "Downloading", state="downloading", dlspeed=1)])
+    debrid = FakeDebrid()
+    interceptor = Interceptor(store, qbt, debrid)
+
+    stats = await interceptor._check_stale_webseeds(qbt._torrents)
+    assert stats["injected"] == 0
+    assert debrid.refreshed == []
+    assert not any(call[0] == "add_webseeds" for call in qbt.calls)
+
+
+async def test_dead_webseed_head_405_falls_back_to_range_get(tmp_path, monkeypatch):
+    store = ConfigStore(tmp_path)
+    interceptor = Interceptor(store, FakeQbt([]), FakeDebrid())
+    dead = "https://download.real-debrid.com/d/EXPIRED/file.mkv"
+    alive = "https://download.real-debrid.com/d/LIVE/file.mkv"
+
+    class FakeResp:
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def head(self, url):
+            return FakeResp(405)
+
+        async def get(self, url, headers=None):
+            return FakeResp(404 if "EXPIRED" in url else 206)
+
+    monkeypatch.setattr(interceptor_mod.httpx, "AsyncClient", lambda **kw: FakeClient())
+
+    dead_found = await interceptor._find_dead_webseeds({dead, alive})
+    assert dead_found == {dead}
+
+
+async def test_unreachable_webseed_is_not_treated_as_dead(tmp_path, monkeypatch):
+    store = ConfigStore(tmp_path)
+    interceptor = Interceptor(store, FakeQbt([]), FakeDebrid())
+    url = "https://download.real-debrid.com/d/LIVE/file.mkv"
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def head(self, url):
+            raise interceptor_mod.httpx.ConnectError("dns failed")
+
+        async def get(self, url, headers=None):
+            raise interceptor_mod.httpx.ConnectError("dns failed")
+
+    monkeypatch.setattr(interceptor_mod.httpx, "AsyncClient", lambda **kw: FakeClient())
+
+    assert await interceptor._find_dead_webseeds({url}) == set()
 
 
 async def test_interceptor_marks_qbt_offline_when_sync_poll_fails(tmp_path):
@@ -359,7 +509,12 @@ async def test_interceptor_only_debrids_stalled_candidates_in_qbt_priority_order
     assert ("resume", ["low"]) in qbt.calls
 
 
-async def test_interceptor_falls_back_to_qbt_priority_when_queue_positions_are_missing(tmp_path, monkeypatch):
+async def test_interceptor_reads_queue_position_from_the_qbt_priority_field(tmp_path, monkeypatch):
+    """Live torrents/info has no queue_position field: the position is 'priority'.
+
+    Equal stall age, so the tie-break decides — and the queue head (priority 1)
+    must win over the torrent nine slots behind it.
+    """
     now = int(time.time())
     store = ConfigStore(tmp_path)
     store.update({
@@ -374,20 +529,20 @@ async def test_interceptor_falls_back_to_qbt_priority_when_queue_positions_are_m
         },
     })
     qbt = FakeQbt([
-        torrent("high", "High Priority Stall", priority=9, last_activity=now - 7200),
-        torrent("low", "Low Priority Stall", priority=1, last_activity=now - 7200),
+        torrent("tail", "Queue Tail Stall", priority=9, last_activity=now - 7200),
+        torrent("head", "Queue Head Stall", priority=1, last_activity=now - 7200),
     ])
     debrid = FakeDebrid()
     interceptor = Interceptor(store, qbt, debrid)
 
     await _settle(interceptor._scan_once())
 
-    assert debrid.resolved == ["magnet:?xt=urn:btih:high"]
+    assert debrid.resolved == ["magnet:?xt=urn:btih:head"]
     assert len(debrid.resolved) == 1
     assert interceptor.stats["queue_frontier_blocked"] == 0
     assert interceptor.stats["queue_frontier_source"] == "none"
-    assert interceptor.stats["last_policy_pass"]["pending_candidates"][0]["hash"] == "high"
-    assert ("add_webseeds", "high", ["https://example.invalid/file.mkv"]) in qbt.calls
+    assert interceptor.stats["last_policy_pass"]["pending_candidates"][0]["hash"] == "head"
+    assert ("add_webseeds", "head", ["https://example.invalid/file.mkv"]) in qbt.calls
 
 
 async def test_interceptor_remembers_local_tag_state_after_handling(tmp_path, monkeypatch):
@@ -482,8 +637,10 @@ async def test_interceptor_uses_age_when_queueing_is_disabled(tmp_path, monkeypa
             }
 
     qbt = NoQueueQbt([
-        torrent("newer", "Newer Stall", priority=1, last_activity=now - 3600, added_on=now - 3600),
-        torrent("older", "Older Stall", priority=9, last_activity=now - 7200, added_on=now - 7200),
+        # Queueing off: real qBittorrent reports priority -1 for every torrent,
+        # so age is all the ordering there is.
+        torrent("newer", "Newer Stall", last_activity=now - 3600, added_on=now - 3600),
+        torrent("older", "Older Stall", last_activity=now - 7200, added_on=now - 7200),
     ])
     debrid = FakeDebrid()
     interceptor = Interceptor(store, qbt, debrid)
@@ -611,6 +768,7 @@ async def test_interceptor_emits_queue_frontier_change_feedback(tmp_path):
     ])
     events = EventBus()
     interceptor = Interceptor(store, qbt, FakeDebrid(enabled=False), events)
+    _ready_snapshot(interceptor, qbt._torrents)
 
     await interceptor._scan_once()
     frontier_events = [event for event in events.history if event["kind"] == "qbt.queue.frontier.changed"]
@@ -620,6 +778,7 @@ async def test_interceptor_emits_queue_frontier_change_feedback(tmp_path):
 
     qbt._torrents[0]["state"] = "stalledDL"
     qbt._torrents[0]["dlspeed"] = 0
+    _ready_snapshot(interceptor, qbt._torrents)
     await interceptor._scan_once()
 
     frontier_events = [event for event in events.history if event["kind"] == "qbt.queue.frontier.changed"]
@@ -667,6 +826,7 @@ async def test_interceptor_marks_completed_scan_updates_as_done(tmp_path):
         )
     ])
     interceptor = Interceptor(store, qbt, FakeDebrid(enabled=False), events)
+    _ready_snapshot(interceptor, qbt._torrents)
 
     await interceptor._scan_once()
 
@@ -993,6 +1153,11 @@ async def _settle(coro) -> None:
         await asyncio.wait(dispatched, timeout=5.0)
 
 
+def _ready_snapshot(interceptor, torrents):
+    interceptor._sync_torrents = {t["hash"]: dict(t) for t in torrents}
+    interceptor._stats.last_sync_at = time.time()
+
+
 def _stalled_candidate_store(tmp_path, **interceptor_overrides):
     store = ConfigStore(tmp_path)
     store.update({
@@ -1094,6 +1259,7 @@ async def test_post_intercept_stall_first_escalation_reannounces(tmp_path):
     qbt = FakeQbt([t])
     interceptor = Interceptor(store, qbt, FakeDebrid(), EventBus())
     interceptor._torrent_state["w1"] = {"last_progress_at": now - 3600}  # 60m, past 45m threshold
+    _ready_snapshot(interceptor, qbt._torrents)
 
     await interceptor._scan_once()
 
@@ -1512,6 +1678,7 @@ async def test_interceptor_removes_stale_candidate_tag_when_torrent_recovers(tmp
         )
     ])
     interceptor = Interceptor(store, qbt, FakeDebrid(enabled=False), events)
+    _ready_snapshot(interceptor, qbt._torrents)
 
     await interceptor._scan_once()
 
@@ -1926,6 +2093,7 @@ async def test_queue_frontier_blocks_lower_priority_stalled_torrents(tmp_path, m
     debrid = FakeDebrid()
     events = EventBus()
     interceptor = Interceptor(store, qbt, debrid, events)
+    _ready_snapshot(interceptor, qbt._torrents)
 
     async def fake_download(url, dest: Path, name: str, anonymity, expected_size=None):
         return DownloadResult(path=tmp_path / name, size=1)
@@ -1970,8 +2138,9 @@ async def test_queue_frontier_infers_blocking_without_reported_positions(tmp_pat
         },
     })
     qbt = FakeQbt([
-        torrent("front", "Queue Front", priority=9, state="downloading", dlspeed=200000, last_activity=now - 7200),
-        torrent("blocked", "Queue Blocked", priority=1, last_activity=now - 7200),
+        # No queue positions at all: priority stays at qBittorrent's -1.
+        torrent("front", "Queue Front", state="downloading", dlspeed=200000, last_activity=now - 7200),
+        torrent("blocked", "Queue Blocked", last_activity=now - 7200),
     ])
     debrid = FakeDebrid()
     events = EventBus()
@@ -2780,9 +2949,10 @@ async def test_interceptor_prunes_missing_state_on_full_sync_update(tmp_path):
         "keep": {"first_seen_at": time.time()},
     }
 
-    torrents = await interceptor._fetch_torrents(None)
+    result = await interceptor._poll_sync()
 
-    assert [t["hash"] for t in torrents] == ["keep"]
+    assert result is not None
+    assert [t["hash"] for t in result["changed"]] == ["keep"]
     assert "gone" not in interceptor._sync_torrents
     assert "gone" not in interceptor._torrent_state
     assert "keep" in interceptor._torrent_state
@@ -2854,7 +3024,12 @@ async def test_sync_update_with_only_removed_torrents_triggers_policy_pass(tmp_p
 
 
 async def test_queue_scan_serves_from_sync_snapshot_without_torrents_info_calls(tmp_path):
-    """With the sync snapshot populated, a queue pass issues zero torrents/info calls."""
+    """With a fresh sync snapshot, the queue scan itself issues zero torrents/info calls.
+
+    The only torrents/info call the whole pass may make is the single-hash
+    re-verification of the torrent it is about to pause — never a library
+    sweep or a page walk.
+    """
     now = int(time.time())
     store = _stalled_candidate_store(tmp_path)
     qbt = FakeQbt([
@@ -2868,10 +3043,17 @@ async def test_queue_scan_serves_from_sync_snapshot_without_torrents_info_calls(
     await interceptor._poll_sync()
     qbt.calls.clear()
 
+    # Scan phase on its own: candidate iteration and frontier cost nothing.
+    assert await interceptor._fetch_queue_frontier(None) is not None
+    assert [t["hash"] async for t in interceptor._iter_stalled_queue(None)] == ["s1", "fresh"]
+    assert [call for call in qbt.calls if call[0] == "torrents"] == []
+
     await _settle(interceptor.scan_once())
 
     assert debrid.resolved == ["magnet:?xt=urn:btih:s1"]
-    assert [call for call in qbt.calls if call[0] == "torrents"] == []
+    assert [call for call in qbt.calls if call[0] == "torrents"] == [
+        ("torrents", {"hashes": ["s1"]}),
+    ]
 
 
 async def test_queue_scan_falls_back_to_api_paging_when_snapshot_empty(tmp_path):
@@ -2891,14 +3073,23 @@ async def test_queue_scan_falls_back_to_api_paging_when_snapshot_empty(tmp_path)
     assert any(call[0] == "torrents" for call in qbt.calls)
 
 
-async def test_queue_frontier_from_snapshot_matches_api_semantics(tmp_path):
+@pytest.mark.parametrize("position_field", ["queue_position", "priority"])
+async def test_queue_frontier_from_snapshot_matches_api_semantics(tmp_path, position_field):
+    """Both paths agree — including on live data, where the field is 'priority'."""
     now = int(time.time())
     store = _stalled_candidate_store(tmp_path)
+
+    def _at(h, name, position, **kwargs):
+        row = torrent(h, name, **kwargs)
+        row.pop("queue_position", None)
+        row[position_field] = position
+        return row
+
     qbt = FakeQbt([
-        torrent("done", "Complete", state="uploading", progress=1.0, queue_position=1),
-        torrent("dl", "Downloading", state="downloading", dlspeed=1000, queue_position=4, last_activity=now),
-        torrent("queued", "Queued", state="queuedDL", queue_position=7, last_activity=now),
-        torrent("stall", "Stall", queue_position=9, last_activity=now - 7200),
+        _at("done", "Complete", 1, state="uploading", progress=1.0),
+        _at("dl", "Downloading", 4, state="downloading", dlspeed=1000, last_activity=now),
+        _at("queued", "Queued", 7, state="queuedDL", last_activity=now),
+        _at("stall", "Stall", 9, last_activity=now - 7200),
     ])
     interceptor = Interceptor(store, qbt, FakeDebrid(enabled=False))
 
@@ -3104,6 +3295,61 @@ async def test_file_stall_ledger_gates_offload_until_a_file_stalls(tmp_path):
     ok, reason = interceptor._candidate_reason(t, now + 10, set())
     assert ok is False
     assert "stall_after" in reason
+
+
+async def test_file_stall_wins_over_a_progressing_sibling(tmp_path):
+    """(h) a frozen file is offload-eligible while siblings keep the torrent downloading."""
+    now = time.time()
+    store = _stalled_candidate_store(tmp_path, stall_after_seconds=3600)
+    t = torrent(
+        "m1", "Multi",
+        state="downloading",
+        dlspeed=500_000,
+        last_activity=int(now - 4000),
+    )
+    qbt = FakeQbt([t])
+    qbt._files = {
+        "m1": [
+            {"index": 0, "name": "frozen.mkv", "size": 100, "progress": 0.1, "priority": 1},
+            {"index": 1, "name": "moving.mkv", "size": 100, "progress": 0.4, "priority": 1},
+        ],
+    }
+    debrid = FakeDebrid()
+    interceptor = Interceptor(store, qbt, debrid, EventBus())
+    interceptor._sync_torrents = {"m1": dict(t)}
+
+    first = now - 4000
+    await interceptor._sample_file_stalls([t], first)
+    ok, _, _ = interceptor._offload_stall_state(t, first)
+    assert ok is False
+
+    qbt._files["m1"][1]["progress"] = 0.9
+    interceptor._file_stall._data["m1"]["last_sampled_at"] = 0
+    await interceptor._sample_file_stalls([t], now)
+    ok, _, detail = interceptor._offload_stall_state(t, now)
+    assert ok is True
+    assert detail == "file ledger"
+
+    t_now = dict(t, last_activity=int(now))
+    interceptor._sync_torrents = {"m1": t_now}
+    ok, reason = interceptor._candidate_reason(t_now, now, set())
+    assert ok is True
+    assert "siblings" in reason
+    hashes = [row["hash"] for row in interceptor._stalled_snapshot(None)]
+    assert hashes == ["m1"]
+
+
+async def test_handle_looks_up_existing_provider_torrent_before_adding(tmp_path):
+    now = int(time.time())
+    store = _stalled_candidate_store(tmp_path)
+    qbt = FakeQbt([torrent("s1", "Stalled Torrent", last_activity=now - 7200)])
+    debrid = FakeDebrid()
+    interceptor = Interceptor(store, qbt, debrid, EventBus())
+
+    await _settle(interceptor._scan_once())
+
+    assert debrid.refreshed == [("magnet:?xt=urn:btih:s1", "s1")]
+    assert debrid.resolved == ["magnet:?xt=urn:btih:s1"]
 
 
 async def test_file_stall_sampling_respects_budget_and_rotates_oldest_first(tmp_path):
@@ -3331,6 +3577,7 @@ async def test_download_only_stops_seeding_torrents_with_budget(tmp_path):
         torrent("u5", "Checking", state="checkingUP", progress=1),
     ])
     interceptor = Interceptor(store, qbt, FakeDebrid(enabled=False), EventBus())
+    _ready_snapshot(interceptor, qbt._torrents)
 
     await interceptor._scan_once()
 
@@ -3356,7 +3603,11 @@ async def test_health_scan_serves_from_sync_snapshot_without_torrents_info(tmp_p
 
     await _settle(interceptor._scan_once())
 
-    assert [call for call in qbt.calls if call[0] == "torrents"] == []
+    # The scan itself stays free: the one torrents/info call belongs to
+    # handling the picked candidate and is scoped to its hash.
+    torrents_calls = [call for call in qbt.calls if call[0] == "torrents"]
+    assert torrents_calls == [("torrents", {"hashes": ["s1"]})]
+    assert all(call[1].get("hashes") for call in torrents_calls)
     assert debrid.resolved == ["magnet:?xt=urn:btih:s1"]
 
 
@@ -3399,6 +3650,206 @@ async def test_completion_reconcile_batches_tag_calls(tmp_path):
     assert add_calls[0][2] == "qbx-done"
 
 
+async def test_stalled_queue_order_is_fcfs_in_both_snapshot_and_api_modes(tmp_path):
+    """F1/S6: one ordering contract for both paths.
+
+    Longest-stalled first; the queue position only breaks ties between
+    torrents that started stalling at the same moment.
+    """
+    now = int(time.time())
+    store = _stalled_candidate_store(tmp_path, stall_after_seconds=3600)
+    rows = [
+        torrent("mid", "Mid Stall", queue_position=4, last_activity=now - 7200),
+        torrent("oldest", "Oldest Stall", queue_position=8, last_activity=now - 20000),
+        torrent("newest", "Newest Stall", queue_position=2, last_activity=now - 5000),
+        torrent("tied", "Tied Stall", queue_position=1, last_activity=now - 7200),
+    ]
+    expected = ["oldest", "tied", "mid", "newest"]
+
+    snapshot_qbt = FakeQbt([dict(row) for row in rows])
+    snapshot = Interceptor(store, snapshot_qbt, FakeDebrid(enabled=False), EventBus())
+    await snapshot._poll_sync()
+    snapshot_qbt.calls.clear()
+    from_snapshot = [t["hash"] async for t in snapshot._iter_stalled_queue(None)]
+
+    api_qbt = FakeQbt([dict(row) for row in rows])
+    api = Interceptor(store, api_qbt, FakeDebrid(enabled=False), EventBus())
+    assert api._snapshot_ready() is False
+    from_api = [t["hash"] async for t in api._iter_stalled_queue(None)]
+
+    assert from_snapshot == expected
+    assert from_api == expected
+    # Queue order would have been a different sequence entirely.
+    assert expected != ["tied", "newest", "mid", "oldest"]
+    # F8: the fallback asks qBittorrent for the stalled set with the filter
+    # value qBittorrent actually accepts, and pages nothing.
+    assert [call for call in api_qbt.calls if call[0] == "torrents"] == [
+        ("torrents", {"filter": "stalled_downloading", "category": None}),
+    ]
+    assert [call for call in snapshot_qbt.calls if call[0] == "torrents"] == []
+
+
+async def test_stale_snapshot_falls_back_to_the_api_and_warns_once(tmp_path):
+    """F2b: a frozen snapshot stops being authoritative once it ages out."""
+    now = int(time.time())
+    store = _stalled_candidate_store(tmp_path, snapshot_max_age_seconds=30)
+    qbt = FakeQbt([torrent("s1", "Stalled One", queue_position=1, last_activity=now - 7200)])
+    events = EventBus()
+    interceptor = Interceptor(store, qbt, FakeDebrid(enabled=False), events)
+
+    await interceptor._poll_sync()
+    qbt.calls.clear()
+
+    assert [t["hash"] async for t in interceptor._iter_stalled_queue(None)] == ["s1"]
+    assert [call for call in qbt.calls if call[0] == "torrents"] == []
+
+    interceptor._stats.last_sync_at = time.time() - 120
+
+    assert [t["hash"] async for t in interceptor._iter_stalled_queue(None)] == ["s1"]
+    assert [t["hash"] async for t in interceptor._iter_stalled_queue(None)] == ["s1"]
+    assert [call for call in qbt.calls if call[0] == "torrents"] == [
+        ("torrents", {"filter": "stalled_downloading", "category": None}),
+        ("torrents", {"filter": "stalled_downloading", "category": None}),
+    ]
+    # One warning per staleness episode, not one per call.
+    assert len([e for e in events.history if e["kind"] == "sync.snapshot.stale"]) == 1
+
+    interceptor._stats.last_sync_at = time.time()
+    assert interceptor._snapshot_ready() is True
+    assert any(e["kind"] == "sync.snapshot.fresh" for e in events.history)
+
+
+async def test_stale_snapshot_ghost_entry_stops_pinning_the_queue_frontier(tmp_path):
+    """F2b: the failure this closes — dead maindata pinning the queue forever."""
+    now = int(time.time())
+    store = _stalled_candidate_store(
+        tmp_path, snapshot_max_age_seconds=30, stall_after_seconds=3600,
+    )
+    qbt = FakeQbt([torrent("s1", "Stalled One", queue_position=9, last_activity=now - 7200)])
+    debrid = FakeDebrid()
+    interceptor = Interceptor(store, qbt, debrid, EventBus())
+
+    await interceptor._poll_sync()
+    # maindata dies here. qBittorrent finished this download long ago, but the
+    # frozen snapshot still shows it downloading at the head of the queue.
+    interceptor._sync_torrents["ghost"] = torrent(
+        "ghost", "Ghost Downloader", state="downloading",
+        dlspeed=500000, queue_position=1, last_activity=now,
+    )
+
+    assert await _settle(interceptor._process_next_in_queue(completion_source="scan")) is None
+    assert debrid.resolved == []
+    assert interceptor.stats["queue_frontier_blocked"] == 1
+
+    interceptor._stats.last_sync_at = time.time() - 120
+
+    await _settle(interceptor._process_next_in_queue(completion_source="scan"))
+
+    assert debrid.resolved == ["magnet:?xt=urn:btih:s1"]
+    assert interceptor.stats["queue_frontier_source"] == "none"
+
+
+async def test_degraded_sync_failure_still_runs_a_policy_pass_through_the_api(tmp_path, monkeypatch):
+    """F3: maindata broken, torrents/info fine — policy must keep running."""
+    now = int(time.time())
+    store = _stalled_candidate_store(tmp_path, sync_poll_seconds=1)
+    qbt = FakeQbt([torrent("s1", "Stalled One", queue_position=1, last_activity=now - 7200)])
+    debrid = FakeDebrid()
+    interceptor = Interceptor(store, qbt, debrid, EventBus())
+    polls = 0
+
+    async def broken_poll_sync():
+        nonlocal polls
+        polls += 1
+        if polls >= 3:
+            interceptor._stop.set()
+        raise RuntimeError("sync/maindata unavailable")
+
+    monkeypatch.setattr(interceptor, "_poll_sync", broken_poll_sync)
+    # Past the health cadence already (and non-zero, so _run does not treat
+    # this as a fresh start and defer the first sweep).
+    interceptor._stats.last_health_at = time.time() - 3600
+
+    await _settle(interceptor._run())
+
+    assert polls == 3
+    assert interceptor.stats["health_count"] >= 1
+    assert debrid.resolved == ["magnet:?xt=urn:btih:s1"]
+    assert any(
+        call[0] == "torrents" and isinstance(call[1], dict)
+        and call[1].get("filter") == "stalled_downloading"
+        for call in qbt.calls
+    )
+    assert interceptor.stats["last_error"] == "sync/maindata unavailable"
+
+
+async def test_handle_skips_offload_when_the_pick_recovered_since_the_scan(tmp_path):
+    """F5: the snapshot said stalled, qBittorrent says downloading — do not pause it."""
+    now = int(time.time())
+    store = _stalled_candidate_store(tmp_path)
+    live = torrent("s1", "Stalled One", queue_position=1, last_activity=now - 7200)
+    qbt = FakeQbt([live])
+    debrid = FakeDebrid()
+    events = EventBus()
+    interceptor = Interceptor(store, qbt, debrid, events)
+
+    await interceptor._poll_sync()
+    # Peers showed up one poll after the snapshot was taken.
+    live["state"] = "downloading"
+    live["dlspeed"] = 500000
+    qbt.calls.clear()
+
+    await _settle(interceptor._scan_once())
+
+    assert debrid.resolved == []
+    assert not any(call[0] == "pause" for call in qbt.calls)
+    assert not any(call[0] == "add_webseeds" for call in qbt.calls)
+    assert any(e["kind"] == "intercept.skip.recovered" for e in events.history)
+    # One extra call, scoped to the one torrent about to be paused.
+    assert [call for call in qbt.calls if call[0] == "torrents"] == [
+        ("torrents", {"hashes": ["s1"]}),
+    ]
+
+    # Narrow on purpose: only real progress counts as recovery. A metadata
+    # fetch or a still-stalled read must not divert normal handling.
+    live["state"] = "metaDL"
+    live["dlspeed"] = 0
+    assert await interceptor._recovered_since_pick(live) is False
+    live["state"] = "stalledDL"
+    assert await interceptor._recovered_since_pick(live) is False
+
+
+async def test_webseed_cache_disabled_never_stores_entries(tmp_path):
+    """F6: webseed_cache_seconds=0 disables the cache, writes included."""
+    store = _stalled_candidate_store(tmp_path, webseed_cache_seconds=0)
+    qbt = FakeQbt([torrent("w1", "Webseeded")])
+    qbt._webseeds["w1"] = ["https://example.invalid/file.mkv"]
+    interceptor = Interceptor(store, qbt, FakeDebrid(enabled=False))
+
+    assert await interceptor._webseed_urls("w1") == {"https://example.invalid/file.mkv"}
+    assert await interceptor._webseed_urls("w1") == {"https://example.invalid/file.mkv"}
+
+    assert len([call for call in qbt.calls if call[0] == "webseeds"]) == 2
+    assert interceptor._webseed_url_cache == {}
+
+
+async def test_qbt_probe_skip_window_is_clamped_for_slow_sync_polls(tmp_path):
+    """F9: a large sync_poll_seconds must not open a multi-minute blind spot."""
+    store = _stalled_candidate_store(tmp_path, sync_poll_seconds=600)
+    qbt = FakeQbt([])
+    interceptor = Interceptor(store, qbt, FakeDebrid(enabled=False))
+
+    interceptor._mark_qbt_ok()
+    assert interceptor._qbt_recently_ok() is True
+
+    # 200s: well inside 3 * 600s, well outside the clamp.
+    interceptor._stats.last_qbt_success_at = time.time() - 200
+    assert interceptor._qbt_recently_ok() is False
+
+    await interceptor._drain_queue(completion_source="scan")
+    assert any(call[0] == "version" for call in qbt.calls)
+
+
 async def test_recovered_reconcile_batches_tag_calls(tmp_path):
     store = ConfigStore(tmp_path)
     torrents = [
@@ -3425,7 +3876,9 @@ def torrent(
     progress: float = 0,
     dlspeed: int = 0,
     num_seeds: int = 0,
-    priority: int = 1,
+    # Real qBittorrent reports the queue position in "priority" and -1 when the
+    # torrent is not queued. Tests that want a queue position pass one.
+    priority: int = -1,
     queue_position: int | None = None,
     last_activity: int = 0,
     added_on: int | None = None,
@@ -3459,20 +3912,38 @@ def _as_list(value):
     return list(value)
 
 
+# qBittorrent's own filter vocabulary (WebAPI 2.15.1). State strings such as
+# "stalledDL" are NOT filter values: an unknown filter is rejected, so a fake
+# that accepts them would hide the bug it is supposed to catch.
+_QBT_FILTER_STATES = {
+    # "downloading" means "not complete and not stopped" — queued and stalled
+    # downloads included.
+    "downloading": {"downloading", "forcedDL", "metaDL", "forcedMetaDL", "queuedDL", "stalledDL"},
+    "stalled_downloading": {"stalledDL"},
+    "stalled_uploading": {"stalledUP"},
+    "errored": {"error", "missingFiles"},
+}
+
+
 def _query_torrents(torrents: list[dict], **kwargs) -> list[dict]:
     """Minimal qBittorrent /torrents/info query emulation for interceptor tests."""
     result = list(torrents)
     category = kwargs.get("category")
     if category:
         result = [t for t in result if (t.get("category") or "") == category]
+    hashes = kwargs.get("hashes")
+    if hashes:
+        wanted = set(_as_list(hashes))
+        result = [t for t in result if t.get("hash") in wanted]
     flt = kwargs.get("filter")
-    if flt == "stalledDL":
-        result = [t for t in result if t.get("state") == "stalledDL"]
-    elif flt == "downloading":
-        result = [t for t in result if t.get("state") in {"downloading", "forcedDL"}]
-    elif flt == "queuedDL":
-        result = [t for t in result if t.get("state") == "queuedDL"]
-    if kwargs.get("sort") == "queue":
+    if flt and flt not in {None, "all"}:
+        if flt not in _QBT_FILTER_STATES:
+            raise AssertionError(f"not a qBittorrent filter value: {flt!r}")
+        result = [t for t in result if t.get("state") in _QBT_FILTER_STATES[flt]]
+    sort = kwargs.get("sort")
+    if sort:
+        if sort not in {"priority", "added_on", "name"}:
+            raise AssertionError(f"not a torrents/info field: sort={sort!r}")
         result.sort(key=lambda t: _priority_key(t, True))
     offset = int(kwargs.get("offset") or 0)
     limit = kwargs.get("limit")

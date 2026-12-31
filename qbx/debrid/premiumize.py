@@ -120,6 +120,29 @@ class Premiumize(DebridProvider):
         # no separate "unrestrict a hoster link" step on this provider.
         return link
 
+    async def find_any(self, info_hash: str) -> DebridStatus | None:
+        data = await self._call("/api/transfer/list")
+        transfers = data.get("transfers") or []
+        wanted = info_hash.lower()
+        for transfer in transfers:
+            src = str(transfer.get("src") or transfer.get("hash") or "").lower()
+            name = str(transfer.get("name") or "").lower()
+            if wanted not in src and wanted not in name:
+                continue
+            state = _state_from_status(str(transfer.get("status") or ""))
+            progress = 100.0 if state == TorrentState.READY else min(
+                99.0, float(transfer.get("progress") or 0) * 100
+            )
+            return DebridStatus(
+                provider=self.name,
+                torrent_id=str(transfer.get("id") or ""),
+                state=state,
+                progress=progress,
+                files=[],
+                raw=transfer,
+            )
+        return None
+
     async def delete(self, torrent_id: str) -> None:
         try:
             await self._call("/api/transfer/delete", data={"id": torrent_id})

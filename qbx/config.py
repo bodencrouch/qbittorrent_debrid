@@ -96,62 +96,15 @@ _SOFT_TOP_LEVEL = frozenset({
     "contract",
 })
 
-# Interceptor knobs read live from ConfigStore each scan. ``enabled`` is
-# start/stop only (see config_patch_is_interceptor_lifecycle) and does not
-# need a qBittorrent client rebuild.
-_SOFT_INTERCEPTOR_KEYS = frozenset({
-    "poll_seconds",
-    "sync_poll_seconds",
-    "health_scan_seconds",
-    "cache_only_categories",
-    "cache_only_on_add",
-    "cache_only_remove_torrent",
-    "local_only_categories",
-    "provider_round_robin",
-    "category_filter",
-    "fallback_to_torrent",
-    "max_wait_minutes",
-    "remove_original",
-    "download_dir",
-    "max_parallel_downloads",
-    "manage_without_debrid",
-    "delivery_mode",
-    "stalled_only",
-    "stalled_min_minutes",
-    "min_stalled_seeds",
-    "max_stalled_download_speed",
-    "max_stalled_availability",
-    "max_debrid_per_scan",
-    "stalled_queue_confirmation_passes",
-    "skip_private",
-    "require_magnet",
-    "tag_candidates",
-    "reannounce_before_debrid",
-    "reannounce_cooldown_minutes",
-    "max_reannounce_per_scan",
-    "auto_retry_failed",
-    "retry_backoff_minutes",
-    "max_retry_attempts",
-    "max_retries_per_scan",
-    "post_intercept_stall_minutes",
-    "post_intercept_max_escalations_per_scan",
-    "attention_include_local_only",
-    "auto_replace_enabled",
-    "max_replacements_per_scan",
-    "metadata_handoff",
-    "metadata_sources",
-    "metadata_fetch_timeout_seconds",
-    "metadata_wait_seconds",
-    "policy_min_interval_seconds",
-    "snapshot_max_age_seconds",
-    "webseed_cache_seconds",
-    "stall_after_seconds",
-    "file_stall_sample_budget_per_pass",
-    "webseed_validate_budget_per_pass",
-    "webseed_validate_cooldown_seconds",
-    "download_only",
-    "download_only_stop_budget_per_pass",
-})
+# Interceptor knobs read live from ConfigStore each scan. Fields marked with
+# ``json_schema_extra={"reload": "hard"}`` on InterceptorConfig trigger a
+# lifecycle or server rebind; every other InterceptorConfig field is soft.
+def _soft_interceptor_keys() -> frozenset[str]:
+    return frozenset(
+        name
+        for name, info in InterceptorConfig.model_fields.items()
+        if (info.json_schema_extra or {}).get("reload") != "hard"
+    )
 
 
 def config_patch_is_soft(patch: dict[str, Any]) -> bool:
@@ -211,10 +164,16 @@ class QbtConfig(BaseModel):
 
 
 class DebridProviderConfig(BaseModel):
-    name: Literal["realdebrid", "alldebrid", "premiumize"]
+    name: Literal["realdebrid", "alldebrid", "alldebrid_legacy", "premiumize"]
     api_key: str = ""  # secret
     enabled: bool = True
     priority: int = 0  # lower = tried first
+    # Optional AllDebrid HTTP folder URL (e.g. https://myfiles.debrid.it/<token>/)
+    # Stored encrypted on disk and redacted in API responses.
+    myfiles_url: str = ""  # secret
+    # AllDebrid delivery mode: "auto" prefers myfiles when myfiles_url is set,
+    # "myfiles" strictly avoids /v4/link/unlock, "legacy_unlock" uses /v4/link/unlock.
+    delivery_strategy: Literal["auto", "myfiles", "legacy_unlock"] = "auto"
 
 
 class AnonymityConfig(BaseModel):
@@ -228,7 +187,7 @@ class AnonymityConfig(BaseModel):
 
 
 class InterceptorConfig(BaseModel):
-    enabled: bool = True
+    enabled: bool = Field(default=True, json_schema_extra={"reload": "hard"})
     poll_seconds: int = 15
     sync_poll_seconds: int = 5
     health_scan_seconds: int = 60
@@ -339,10 +298,13 @@ class InterceptorConfig(BaseModel):
     metadata_sources: list[str] = Field(default_factory=lambda: list(DEFAULT_METADATA_SOURCES))
     metadata_fetch_timeout_seconds: int = 30
     metadata_wait_seconds: int = 120
+    # Promote missing-metadata torrents above all normal queued torrents;
+    # force_start torrents remain strictly highest priority.
+    prioritize_missing_metadata: bool = True
     # BEP 19 HTTP webseed proxy for multi-file and query-string debrid URLs.
-    webseed_proxy_enabled: bool = True
-    webseed_proxy_port: int = 8485
-    webseed_proxy_interface: str = ""
+    webseed_proxy_enabled: bool = Field(default=True, json_schema_extra={"reload": "hard"})
+    webseed_proxy_port: int = Field(default=8485, json_schema_extra={"reload": "hard"})
+    webseed_proxy_interface: str = Field(default="", json_schema_extra={"reload": "hard"})
 
 
 class DuplicatesConfig(BaseModel):
@@ -648,12 +610,17 @@ _PROVIDER_ENV_SKIP = frozenset({
     "QBX_CONFIG_DIR",
     "QBX_REALDEBRID_API_KEY",
     "QBX_ALLDEBRID_API_KEY",
+    "QBX_ALLDEBRID_MYFILES_URL",
+    "QBX_ALLDEBRID_DELIVERY_STRATEGY",
+    "QBX_ALLDEBRID_LEGACY_API_KEY",
     "QBX_PREMIUMIZE_API_KEY",
     "QBX_REALDEBRID_ENABLED",
     "QBX_ALLDEBRID_ENABLED",
+    "QBX_ALLDEBRID_LEGACY_ENABLED",
     "QBX_PREMIUMIZE_ENABLED",
     "QBX_REALDEBRID_PRIORITY",
     "QBX_ALLDEBRID_PRIORITY",
+    "QBX_ALLDEBRID_LEGACY_PRIORITY",
     "QBX_PREMIUMIZE_PRIORITY",
 })
 
@@ -665,6 +632,8 @@ def _upsert_provider(
     api_key: str | None = None,
     enabled: bool | None = None,
     priority: int | None = None,
+    myfiles_url: str | None = None,
+    delivery_strategy: str | None = None,
 ) -> list[dict]:
     out = [dict(p) for p in providers]
     for p in out:
@@ -675,16 +644,30 @@ def _upsert_provider(
                 p["enabled"] = enabled
             if priority is not None:
                 p["priority"] = priority
+            if myfiles_url is not None:
+                p["myfiles_url"] = myfiles_url
+            if delivery_strategy is not None:
+                p["delivery_strategy"] = delivery_strategy
             if api_key:
                 p["enabled"] = True if enabled is None else enabled
             return out
-    default_priority = {"alldebrid": 0, "realdebrid": 1, "premiumize": 2}.get(name, 1)
-    out.append({
+    default_priority = {
+        "alldebrid": 0,
+        "realdebrid": 1,
+        "premiumize": 2,
+        "alldebrid_legacy": 10,
+    }.get(name, 1)
+    entry: dict[str, Any] = {
         "name": name,
         "api_key": api_key or "",
         "enabled": True if enabled is None else enabled,
         "priority": default_priority if priority is None else priority,
-    })
+    }
+    if myfiles_url is not None:
+        entry["myfiles_url"] = myfiles_url
+    if delivery_strategy is not None:
+        entry["delivery_strategy"] = delivery_strategy
+    out.append(entry)
     return out
 
 
@@ -719,6 +702,7 @@ def apply_provider_env_keys(data: dict[str, Any], environ: dict[str, str] | None
     for name, prefix in (
         ("realdebrid", "QBX_REALDEBRID"),
         ("alldebrid", "QBX_ALLDEBRID"),
+        ("alldebrid_legacy", "QBX_ALLDEBRID_LEGACY"),
         ("premiumize", "QBX_PREMIUMIZE"),
     ):
         key = env.get(f"{prefix}_API_KEY")
@@ -730,7 +714,19 @@ def apply_provider_env_keys(data: dict[str, Any], environ: dict[str, str] | None
         priority_raw = env.get(f"{prefix}_PRIORITY")
         if priority_raw is not None and not str(priority_raw).strip():
             priority_raw = None
-        if key is None and enabled_raw is None and priority_raw is None:
+        myfiles_raw = env.get(f"{prefix}_MYFILES_URL") if name == "alldebrid" else None
+        if myfiles_raw is not None and not str(myfiles_raw).strip():
+            myfiles_raw = None
+        strategy_raw = env.get(f"{prefix}_DELIVERY_STRATEGY") if name == "alldebrid" else None
+        if strategy_raw is not None and not str(strategy_raw).strip():
+            strategy_raw = None
+        if (
+            key is None
+            and enabled_raw is None
+            and priority_raw is None
+            and myfiles_raw is None
+            and strategy_raw is None
+        ):
             continue
         enabled = _coerce_env_value(enabled_raw) if enabled_raw is not None else None
         if enabled is not None and not isinstance(enabled, bool):
@@ -747,6 +743,8 @@ def apply_provider_env_keys(data: dict[str, Any], environ: dict[str, str] | None
             api_key=key if key else None,
             enabled=enabled if isinstance(enabled, bool) else None,
             priority=priority,
+            myfiles_url=myfiles_raw.strip() if myfiles_raw else None,
+            delivery_strategy=strategy_raw.strip() if strategy_raw else None,
         )
         changed = True
 
@@ -829,7 +827,7 @@ def apply_provider_upserts(data: dict[str, Any], upserts: list[dict]) -> dict[st
     providers = list(data.get("providers") or [])
     for item in upserts:
         name = item.get("name")
-        if name not in {"realdebrid", "alldebrid", "premiumize"}:
+        if name not in {"realdebrid", "alldebrid", "alldebrid_legacy", "premiumize"}:
             continue
         providers = _upsert_provider(
             providers,
@@ -837,10 +835,26 @@ def apply_provider_upserts(data: dict[str, Any], upserts: list[dict]) -> dict[st
             api_key=item.get("api_key"),
             enabled=item.get("enabled"),
             priority=item.get("priority"),
+            myfiles_url=item.get("myfiles_url"),
+            delivery_strategy=item.get("delivery_strategy"),
         )
     data = dict(data)
     data["providers"] = providers
     return data
+
+
+def _iter_encrypted_secret_fields(cfg: AppConfig) -> list[tuple[Any, str]]:
+    """Single source of truth for encrypted secret fields on AppConfig."""
+    holders: list[tuple[Any, str]] = [
+        (cfg.qbt, "password"),
+        (cfg.arr.sonarr, "api_key"),
+        (cfg.arr.radarr, "api_key"),
+    ]
+    for p in cfg.providers:
+        holders.append((p, "api_key"))
+        if p.myfiles_url:
+            holders.append((p, "myfiles_url"))
+    return holders
 
 
 class ConfigStore:
@@ -885,9 +899,10 @@ class ConfigStore:
             self._write(AppConfig.model_validate(data))
 
         cfg = AppConfig.model_validate(data)
-        cfg.qbt.password = self.box.decrypt(cfg.qbt.password)
-        for p in cfg.providers:
-            p.api_key = self.box.decrypt(p.api_key)
+        for obj, attr in _iter_encrypted_secret_fields(cfg):
+            val = getattr(obj, attr)
+            if val:
+                setattr(obj, attr, self.box.decrypt(val))
         return cfg
 
     def reload(self) -> AppConfig:
@@ -897,9 +912,10 @@ class ConfigStore:
 
     def _write(self, cfg: AppConfig) -> None:
         out = cfg.model_copy(deep=True)
-        out.qbt.password = self.box.encrypt(out.qbt.password)
-        for p in out.providers:
-            p.api_key = self.box.encrypt(p.api_key)
+        for obj, attr in _iter_encrypted_secret_fields(out):
+            val = getattr(obj, attr)
+            if val:
+                setattr(obj, attr, self.box.encrypt(val))
         data = _strip_none(out.model_dump(mode="json"))
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(tomli_w.dumps(data))
@@ -918,22 +934,24 @@ class ConfigStore:
         with self._lock:
             merged = _deep_merge(self.config.model_dump(mode="json"), patch)
             cfg = AppConfig.model_validate(merged)
-            if cfg.qbt.password == REDACTED:
-                cfg.qbt.password = self.config.qbt.password
-            if cfg.server.api_token == REDACTED:
-                cfg.server.api_token = self.config.server.api_token
-            if cfg.anonymity.proxy_url == REDACTED:
-                cfg.anonymity.proxy_url = self.config.anonymity.proxy_url
+            for obj, attr, prev in (
+                (cfg.qbt, "password", self.config.qbt.password),
+                (cfg.server, "api_token", self.config.server.api_token),
+                (cfg.anonymity, "proxy_url", self.config.anonymity.proxy_url),
+            ):
+                if getattr(obj, attr) == REDACTED:
+                    setattr(obj, attr, prev)
+            for svc_name in ("sonarr", "radarr"):
+                svc = getattr(cfg.arr, svc_name)
+                old_svc = getattr(self.config.arr, svc_name)
+                if svc.api_key == REDACTED or not svc.api_key:
+                    svc.api_key = old_svc.api_key
             for p in cfg.providers:
-                if p.api_key == REDACTED:
-                    old = next((o for o in self.config.providers if o.name == p.name), None)
-                    p.api_key = old.api_key if old else ""
-            # Empty API key on update: keep previous if provider already existed.
-            for p in cfg.providers:
-                if not p.api_key:
-                    old = next((o for o in self.config.providers if o.name == p.name), None)
-                    if old and old.api_key:
-                        p.api_key = old.api_key
+                old = next((o for o in self.config.providers if o.name == p.name), None)
+                for secret_field in ("api_key", "myfiles_url"):
+                    val = getattr(p, secret_field)
+                    if val == REDACTED or not val:
+                        setattr(p, secret_field, getattr(old, secret_field, "") if old else "")
             self.config = cfg
             self._write(cfg)
             return cfg
@@ -948,8 +966,9 @@ class ConfigStore:
         if data["server"]["api_token"]:
             data["server"]["api_token"] = REDACTED
         for p in data["providers"]:
-            if p["api_key"]:
-                p["api_key"] = REDACTED
+            for secret_field in ("api_key", "myfiles_url"):
+                if p.get(secret_field):
+                    p[secret_field] = REDACTED
         proxy = data.get("anonymity", {}).get("proxy_url") or ""
         if proxy and "@" in proxy:
             # Hide embedded credentials in proxy URLs (user:pass@host).
@@ -961,3 +980,6 @@ class ConfigStore:
                 if isinstance(svc, dict) and svc.get("api_key"):
                     svc["api_key"] = REDACTED
         return data
+
+
+_SOFT_INTERCEPTOR_KEYS = _soft_interceptor_keys()

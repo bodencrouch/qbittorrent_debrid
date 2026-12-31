@@ -9,6 +9,7 @@ from qbx.config import (
     ConfigStore,
     apply_provider_env_keys,
     cli_overrides_from_args,
+    config_patch_is_interceptor_lifecycle,
     config_patch_is_soft,
     env_overrides,
 )
@@ -96,6 +97,53 @@ def test_webui_toml_wins_over_env(tmp_path, monkeypatch):
     reopened = ConfigStore(tmp_path)
     assert reopened.config.interceptor.stalled_min_minutes == 30
     assert reopened.config.interceptor.stalled_only is True
+
+
+def test_arr_api_keys_encrypted_redacted_and_preserved(tmp_path):
+    store = ConfigStore(tmp_path)
+    store.update({
+        "arr": {
+            "sonarr": {"enabled": True, "url": "http://sonarr", "api_key": "sonarr-secret"},
+            "radarr": {"enabled": True, "url": "http://radarr", "api_key": "radarr-secret"},
+        }
+    })
+    raw_text = store.path.read_text()
+    assert "sonarr-secret" not in raw_text
+    assert "radarr-secret" not in raw_text
+    raw = tomllib.loads(raw_text)
+    assert raw["arr"]["sonarr"]["api_key"].startswith("enc:")
+    assert raw["arr"]["radarr"]["api_key"].startswith("enc:")
+
+    red = store.redacted()
+    assert red["arr"]["sonarr"]["api_key"] == REDACTED
+    assert red["arr"]["radarr"]["api_key"] == REDACTED
+
+    reopened = ConfigStore(tmp_path)
+    assert reopened.config.arr.sonarr.api_key == "sonarr-secret"
+    assert reopened.config.arr.radarr.api_key == "radarr-secret"
+
+    reopened.update({
+        "arr": {
+            "sonarr": {"api_key": REDACTED},
+            "radarr": {"api_key": ""},
+        }
+    })
+    assert reopened.config.arr.sonarr.api_key == "sonarr-secret"
+    assert reopened.config.arr.radarr.api_key == "radarr-secret"
+
+
+def test_soft_interceptor_keys_derived_from_schema():
+    from qbx.config import _SOFT_INTERCEPTOR_KEYS
+
+    for hard_key in (
+        "enabled",
+        "webseed_proxy_enabled",
+        "webseed_proxy_port",
+        "webseed_proxy_interface",
+    ):
+        assert hard_key not in _SOFT_INTERCEPTOR_KEYS
+    for soft_key in ("poll_seconds", "prioritize_missing_metadata", "download_only"):
+        assert soft_key in _SOFT_INTERCEPTOR_KEYS
 
 
 def test_env_applies_when_not_in_toml(tmp_path, monkeypatch):
@@ -241,3 +289,7 @@ def test_config_patch_is_soft_classification():
     # Unknown top-level → hard (safe default)
     assert not config_patch_is_soft({"weird": {"x": 1}})
     assert not config_patch_is_soft({})
+    assert config_patch_is_interceptor_lifecycle({"interceptor": {"enabled": False}})
+    assert config_patch_is_interceptor_lifecycle({"configured": True, "interceptor": {"enabled": True}})
+    assert not config_patch_is_interceptor_lifecycle({"interceptor": {"enabled": False, "stalled_only": True}})
+    assert not config_patch_is_interceptor_lifecycle({"qbt": {"url": "http://x"}, "interceptor": {"enabled": True}})

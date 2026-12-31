@@ -9,10 +9,12 @@ __all__ = [
     "attention_summary",
     "build_attention_items",
     "build_attention_payload",
+    "build_torrent_attention",
 ]
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -255,6 +257,42 @@ def _matcher_failed_torrent_items(
                 href="/?view=torrents",
             )
         )
+    return items
+
+
+def build_torrent_attention(
+    torrents: list[dict],
+    *,
+    stalled_threshold_sec: int = 1800,
+    state_lookup: Callable[[str], dict] | None = None,
+    local_only_categories: set[str] | None = None,
+    cache_only_categories: set[str] | None = None,
+    include_local_only: bool = False,
+    skip_streak_threshold: int = 3,
+) -> list[AttentionItem]:
+    """Aggregate all torrent-level attention items for *torrents*.
+
+    Combines stalled/error states (:func:`_stalled_torrent_items`),
+    qbx-paused debrid states (:func:`_qbx_paused_torrent_items`), and
+    repeated matcher skip streaks (:func:`_matcher_failed_torrent_items`).
+    """
+    items = _stalled_torrent_items(
+        torrents,
+        stalled_threshold_sec=stalled_threshold_sec,
+    )
+    items += _qbx_paused_torrent_items(
+        torrents,
+        idle_threshold_sec=stalled_threshold_sec,
+        state_lookup=state_lookup,
+        local_only_categories=local_only_categories or frozenset(),
+        cache_only_categories=cache_only_categories or frozenset(),
+        include_local_only=include_local_only,
+    )
+    items += _matcher_failed_torrent_items(
+        torrents,
+        skip_streak_threshold=skip_streak_threshold,
+        state_lookup=state_lookup,
+    )
     return items
 
 

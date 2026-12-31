@@ -10,7 +10,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { ControlApi, IntegrationService, QbtServiceExt, type UpdateCheckResult, type UpdateRelease, type UpdateSource } from "@/api/backend"
+import { ControlApi, IntegrationService, QbtServiceExt, eventsUrl, logsUrl, type EventEntry, type LogEntry, type UpdateCheckResult, type UpdateRelease, type UpdateSource } from "@/api/backend"
 import { IntegrationHealthPanel } from "@/components/IntegrationHealthPanel"
 import { MatcherRulesPanel } from "@/components/MatcherRulesPanel"
 import { cn, getErrorMessage } from "@/lib/utils"
@@ -232,6 +232,8 @@ export function SettingsPanel({ open, onClose, onSaved, initialSection, embedded
   const [form, setForm] = useState<SettingsForm | null>(null)
   const [baseline, setBaseline] = useState<SettingsForm | null>(null)
   const [busy, setBusy] = useState(false)
+  const [saveWait, setSaveWait] = useState("")
+  const [saveFeed, setSaveFeed] = useState<string[]>([])
   const [error, setError] = useState("")
   const [version, setVersion] = useState("")
   const [updateBusy, setUpdateBusy] = useState(false)
@@ -245,7 +247,106 @@ export function SettingsPanel({ open, onClose, onSaved, initialSection, embedded
   const [selectedTag, setSelectedTag] = useState("")
   const [rowStatus, setRowStatus] = useState<Record<string, ApplyStatus>>({})
   const [pathsBusy, setPathsBusy] = useState(false)
-  const softTimers = useRef<Record<string, number>>({})
+  const applyingAny = Object.values(rowStatus).some((s) => s === "applying")
+  const watchingSave = busy || applyingAny
+
+  useEffect(() => {
+    if (!open || !watchingSave) {
+      return
+    }
+    const started = Date.now()
+    let lastMsg = busy ? "Sending config to qbx…" : "Applying setting…"
+    setSaveWait(lastMsg)
+    setSaveFeed([lastMsg])
+    uiLog("ui.settings.save.wait", lastMsg)
+
+    const pushLine = (message: string) => {
+      if (!message) return
+      lastMsg = message
+      const elapsed = Math.round((Date.now() - started) / 1000)
+      setSaveWait(elapsed > 0 ? `${message}  (${elapsed}s)` : message)
+      setSaveFeed((prev) => {
+        const next = prev[prev.length - 1] === message ? prev : [...prev, message]
+        return next.length > 12 ? next.slice(-12) : next
+      })
+      uiLog("ui.settings.save.wait", message)
+    }
+
+    const startedAt = started / 1000 - 0.25
+
+    const applyEvent = (kind: string, message: string, ts?: number) => {
+      if (!message) return
+      if (typeof ts === "number" && ts < startedAt) return
+      if (
+        kind === "config.save" ||
+        kind === "log" ||
+        kind.startsWith("interceptor.") ||
+        kind.startsWith("automation.") ||
+        kind.startsWith("debrid.")
+      ) {
+        pushLine(message)
+      }
+    }
+
+    const es = new EventSource(eventsUrl(0))
+    es.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data) as EventEntry
+        applyEvent(String(data.kind || ""), String(data.message || ""), Number(data.ts || 0))
+      } catch {
+        /* ignore keepalive / parse */
+      }
+    }
+
+    const logs = new EventSource(logsUrl(0))
+    logs.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data) as LogEntry
+        if (Number(data.ts || 0) < startedAt) return
+        const src = String(data.source || "")
+        if (
+          src.includes("qbx.config") ||
+          src.includes("interceptor") ||
+          src.includes("automation") ||
+          src.includes("qbx.qbt") ||
+          src.includes("qbx.server")
+        ) {
+          pushLine(String(data.message || ""))
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const tick = window.setInterval(() => {
+      const elapsed = Math.round((Date.now() - started) / 1000)
+      setSaveWait(`${lastMsg}  (${elapsed}s)`)
+    }, 1000)
+
+    const token = localStorage.getItem("qbx_token") || ""
+    const poll = window.setInterval(() => {
+      void fetch("/api/events/recent?since=0", {
+        headers: token ? { "X-API-Token": token } : {},
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((body) => {
+          const events = ((body && body.events) || []) as EventEntry[]
+          const relevant = events.filter((e) => Number(e.ts || 0) >= startedAt)
+          const last = relevant[relevant.length - 1]
+          if (last && last.message) {
+            applyEvent(String(last.kind || ""), String(last.message), Number(last.ts || 0))
+          }
+        })
+        .catch(() => undefined)
+    }, 750)
+
+    return () => {
+      es.close()
+      logs.close()
+      window.clearInterval(tick)
+      window.clearInterval(poll)
+    }
+  }, [open, watchingSave, busy])
 
   useEffect(() => {
     if (!open) return
@@ -428,11 +529,14 @@ export function SettingsPanel({ open, onClose, onSaved, initialSection, embedded
     (key: string, patch: Record<string, unknown>, revert: () => void) => {
       if (softTimers.current[key]) window.clearTimeout(softTimers.current[key])
       setStatus(key, "applying")
+      setSaveWait("Applying setting…")
       softTimers.current[key] = window.setTimeout(() => {
         void (async () => {
           try {
             await ControlApi.updateConfig(patch)
             setStatus(key, "applied")
+            setSaveWait("")
+            setSaveFeed([])
             setBaseline((prev) => (prev && form ? { ...prev, ...pickSoftBaseline(form, patch) } : prev))
             onSaved?.()
             const touchesPaths =
@@ -451,6 +555,7 @@ export function SettingsPanel({ open, onClose, onSaved, initialSection, embedded
           } catch (err) {
             revert()
             setStatus(key, "error")
+            setSaveWait("")
             toast.error(getErrorMessage(err))
             window.setTimeout(() => setStatus(key, "idle"), 2000)
           }
@@ -512,6 +617,7 @@ export function SettingsPanel({ open, onClose, onSaved, initialSection, embedded
     if (!form) return
     setBusy(true)
     setError("")
+    setSaveWait("Sending config to qbx…")
     uiLog("ui.settings.save", "Saving connection / providers / anonymity")
     try {
       const providers = form.providers.map((p) => ({
@@ -520,7 +626,7 @@ export function SettingsPanel({ open, onClose, onSaved, initialSection, embedded
         priority: p.priority,
         api_key: p.api_key.trim() ? p.api_key.trim() : p.has_secret ? REDACTED : "",
       }))
-      await ControlApi.updateConfig({
+      const saved = await ControlApi.updateConfig({
         configured: true,
         qbt: {
           url: form.qbt_url.trim(),
@@ -558,17 +664,20 @@ export function SettingsPanel({ open, onClose, onSaved, initialSection, embedded
       } else if (!form.api_token_has_secret) {
         localStorage.removeItem("qbx_token")
       }
-      const refreshed = fromConfig(await ControlApi.getConfig())
+      const refreshed = fromConfig(saved)
       setForm((prev) => (prev ? { ...prev, ...saveSlice(refreshed), providers: refreshed.providers } : refreshed))
       setBaseline((prev) =>
         prev ? { ...prev, ...saveSlice(refreshed), providers: refreshed.providers } : refreshed,
       )
       uiLog("ui.settings.save.ok", "Settings saved")
       toast.success("Saved connection settings")
+      setSaveWait("")
+      setSaveFeed([])
       onSaved?.()
     } catch (err) {
       const msg = getErrorMessage(err)
       setError(msg)
+      setSaveWait("")
       uiLog("ui.settings.save.failed", msg)
       toast.error(msg)
     } finally {
@@ -637,7 +746,7 @@ export function SettingsPanel({ open, onClose, onSaved, initialSection, embedded
           s === "error" && "text-red-400",
         )}
       >
-        {s === "applying" ? "Applying…" : s === "applied" ? "Applied" : "Error"}
+        {s === "applying" ? (saveWait || "Applying…") : s === "applied" ? "Applied" : "Error"}
       </span>
     )
   }
@@ -1460,10 +1569,32 @@ export function SettingsPanel({ open, onClose, onSaved, initialSection, embedded
               )}
             </div>
 
+            {watchingSave && (
+              <div className="shrink-0 border-t border-border px-4 py-2 bg-sky-500/10 space-y-1">
+                <p className="text-[11px] font-medium text-foreground truncate" title={saveWait}>
+                  {saveWait || "Working…"}
+                </p>
+                {saveFeed.length > 1 && (
+                  <ol className="max-h-24 overflow-auto text-[10px] font-mono text-muted-foreground space-y-0.5">
+                    {saveFeed.map((line, i) => (
+                      <li key={`${i}-${line}`} className={i === saveFeed.length - 1 ? "text-foreground" : ""}>
+                        {line}
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </div>
+            )}
             {dirtySave && (
               <div className="shrink-0 border-t border-border px-4 py-2 flex items-center gap-2 bg-amber-500/10">
-                <span className="text-[11px] text-muted-foreground flex-1">
-                  Unsaved changes in Connection, Providers, or Anonymity
+                <span className="text-[11px] text-muted-foreground flex-1 min-w-0">
+                  {busy && saveWait ? (
+                    <span className="block font-medium text-foreground truncate" title={saveWait}>
+                      {saveWait}
+                    </span>
+                  ) : (
+                    "Unsaved changes in Connection, Providers, or Anonymity"
+                  )}
                 </span>
                 <Button
                   size="sm"

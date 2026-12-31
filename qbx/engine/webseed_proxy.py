@@ -23,7 +23,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import httpx
 import uvicorn
@@ -31,12 +31,14 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
 from ..anonymity import httpx_kwargs
+from ..debrid.manager import DebridManager
 
 log = logging.getLogger("qbx.webseed_proxy")
 
 _SIOCGIFADDR = 0x8915
 _REFRESH_COOLDOWN_SECONDS = 60.0
 _REFRESH_TRIGGER_STATUSES = frozenset({403, 404, 410})
+_RATE_LIMIT_STATUSES = frozenset({429, 503})
 _STREAM_CHUNK_BYTES = 65536
 _FORWARD_REQUEST_HEADERS = ("range", "if-range")
 _FORWARD_RESPONSE_HEADERS = (
@@ -73,6 +75,25 @@ def _normalize_file_entry(
         "locked_link": locked_link,
         "unlocked_at": float(item.get("unlocked_at") or (default_unlocked_at if url else 0.0)),
     }
+
+
+def _backoff_host_key(url: str, fallback: str) -> str:
+    """Derive a host-scoped backoff key for rate-limited or quota-gated hosts."""
+    try:
+        host = (urlsplit(url or "").hostname or "").strip().lower()
+    except Exception:
+        host = ""
+    return host or fallback
+
+
+def _retry_after_seconds(resp: httpx.Response, default: float) -> float:
+    raw = (resp.headers.get("retry-after") or "").strip()
+    if raw:
+        try:
+            return max(5.0, min(float(raw), 300.0))
+        except ValueError:
+            pass
+    return max(5.0, float(default))
 
 
 def _retry_after_503(seconds: float) -> Response:
@@ -398,6 +419,7 @@ def register_bep19_routes(
     last_refresh_at: dict[str, float] = {}
     unlock_locks: dict[tuple[str, str], asyncio.Lock] = {}
     unlock_backoff_until: dict[str, float] = {}
+    upstream_backoff_until: dict[str, float] = {}
     unlock_semaphore = asyncio.Semaphore(max(1, int(max_concurrent_unlocks)))
 
     def _get_registry() -> WebseedProxyRegistry:
@@ -487,6 +509,23 @@ def register_bep19_routes(
             raise HTTPException(status_code=404, detail="mapped file not found after refresh")
         return str(refreshed_entry.get("url") or "").strip() or None
 
+    async def _maybe_backoff_upstream(
+        url: str,
+        client: httpx.AsyncClient,
+        upstream: httpx.Response,
+        host_key: str,
+    ) -> Response | None:
+        if (
+            upstream.status_code not in _RATE_LIMIT_STATUSES
+            and not DebridManager.is_quota_backoff_response(url, upstream)
+        ):
+            return None
+        wait_s = _retry_after_seconds(upstream, refresh_cooldown_seconds)
+        upstream_backoff_until[host_key] = time.monotonic() + wait_s
+        await upstream.aclose()
+        await client.aclose()
+        return _retry_after_503(wait_s)
+
     @app.api_route("/bep19/{info_hash}/{file_path:path}", methods=["GET", "HEAD"])
     async def bep19_proxy(request: Request, info_hash: str, file_path: str):
         reg = _get_registry()
@@ -502,6 +541,14 @@ def register_bep19_routes(
                 return _retry_after_503(refresh_cooldown_seconds)
             target_url = unlocked
 
+        # Respect active per-host rate-limit or daily-quota cooldowns so
+        # qBittorrent backs off cleanly instead of hammering upstream.
+        host_key = _backoff_host_key(target_url, h)
+        now = time.monotonic()
+        backoff_until = upstream_backoff_until.get(host_key, 0.0)
+        if now < backoff_until:
+            return _retry_after_503(max(5.0, backoff_until - now))
+
         method = request.method.upper()
         forward_headers = {
             name: request.headers[name]
@@ -513,6 +560,10 @@ def register_bep19_routes(
             client, upstream = await _open_upstream(method, target_url, forward_headers)
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502, detail=f"upstream request failed: {exc}") from exc
+
+        backoff_resp = await _maybe_backoff_upstream(target_url, client, upstream, host_key)
+        if backoff_resp is not None:
+            return backoff_resp
 
         can_retry = (unlock_callback is not None and entry.get("locked_link")) or (
             refresh_callback is not None
@@ -529,6 +580,9 @@ def register_bep19_routes(
                 raise HTTPException(
                     status_code=502, detail=f"upstream retry failed: {exc}"
                 ) from exc
+            backoff_resp = await _maybe_backoff_upstream(retry_url, client, upstream, host_key)
+            if backoff_resp is not None:
+                return backoff_resp
 
         resp_headers = {
             name: upstream.headers[name]

@@ -56,6 +56,11 @@ def test_inject_script_has_a_visible_toast_layer():
     assert "qbxToastHost" in SRC
 
 
+def test_inject_script_opens_a_debrid_picker_not_a_blind_intercept():
+    assert "stripInflight" in SRC
+    assert "pickerPollInflight" in SRC
+
+
 def test_open_shell_action_does_not_require_a_selection():
     """Opening the shell is navigation, not a per-torrent operation."""
     start = SRC.index("function openShell(")
@@ -119,6 +124,7 @@ def test_real_transferlist_fragment_is_not_injected():
         fragment, inject_qbx=True, bootstrap={"version": "0.1.0", "tokenRequired": True}
     ).body.decode()
     assert "/qbx/inject.js" not in html
+    assert "/qbx/qbt-props.js" not in html
     assert "qbx-bootstrap" not in html
     # Confirm this really is the body-less fragment we think it is.
     assert "<body" not in html
@@ -144,7 +150,9 @@ def test_injects_script_once_before_body_close(tmp_path):
     html = qbt_proxy.serve_webui_file(page, inject_qbx=True).body.decode()
 
     assert html.count("/qbx/inject.js") == 1
+    assert html.count("/qbx/qbt-props.js") == 1
     assert html.index("/qbx/inject.js") < html.index("</body>")
+    assert html.index("/qbx/inject.js") < html.index("/qbx/qbt-props.js")
 
 
 def test_no_injection_when_disabled(tmp_path):
@@ -259,6 +267,7 @@ def test_bootstrap_version_cache_busts_the_assets(tmp_path):
     ).body.decode()
     assert "/qbx/inject.js?v=9.9.9" in html
     assert "/qbx/inject.css?v=9.9.9" in html
+    assert "/qbx/qbt-props.js?v=9.9.9" in html
 
 
 def test_bootstrap_escapes_angle_brackets(tmp_path):
@@ -396,6 +405,14 @@ def test_inject_assets_are_served(tmp_path):
         assert js.status_code == 200
         assert "javascript" in js.headers["content-type"]
 
+        props = client.get("/qbx/qbt-props.js")
+        assert props.status_code == 200
+        assert "javascript" in props.headers["content-type"]
+        assert "webseeds/health" in props.text
+        assert 'divId + " > table.dynamicTable"' in props.text
+        assert "qbxFileLocPanel" in props.text
+        assert "insertBefore(btn, nameTd.firstChild)" not in props.text
+
         css = client.get("/qbx/inject.css")
         assert css.status_code == 200
         assert "text/css" in css.headers["content-type"]
@@ -407,6 +424,7 @@ def test_qbt_index_is_served_with_the_qbx_integration(tmp_path):
         res = client.get("/qbt/")
         assert res.status_code == 200
         assert "/qbx/inject.js" in res.text
+        assert "/qbx/qbt-props.js" in res.text
         assert "/qbx/inject.css" in res.text
         assert 'id="qbx-bootstrap"' in res.text
 

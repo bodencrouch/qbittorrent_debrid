@@ -1000,6 +1000,11 @@ window.addEventListener("DOMContentLoaded", async (event) => {
 
     let syncMainDataTimeoutID = -1;
     let syncRequestInProgress = false;
+    // qbx: a click that calls updateMainData() while maindata is already in
+    // flight used to be dropped (syncData returns early). Queue a follow-up
+    // so pause/start/etc. actually refresh the table after the in-flight
+    // request finishes instead of looking like dead buttons.
+    let syncRefreshQueued = false;
     const syncMainData = () => {
         syncRequestInProgress = true;
         const url = new URL("api/v2/sync/maindata", window.location);
@@ -1182,21 +1187,37 @@ window.addEventListener("DOMContentLoaded", async (event) => {
                     }
 
                     syncRequestInProgress = false;
-                    syncData(window.qBittorrent.Client.getSyncMainDataInterval());
+                    if (syncRefreshQueued) {
+                        syncRefreshQueued = false;
+                        syncData(100);
+                    }
+                    else {
+                        syncData(window.qBittorrent.Client.getSyncMainDataInterval());
+                    }
                 },
                 (error) => {
                     const errorDiv = document.getElementById("error_div");
                     if (errorDiv)
                         errorDiv.textContent = "QBT_TR(qBittorrent client is not reachable)QBT_TR[CONTEXT=HttpServer]";
                     syncRequestInProgress = false;
-                    syncData(document.hidden
-                        ? (window.qBittorrent.Cache.preferences.get().web_ui_session_timeout * 1000) / 2
-                        : 2000);
+                    if (syncRefreshQueued) {
+                        syncRefreshQueued = false;
+                        syncData(100);
+                    }
+                    else {
+                        syncData(document.hidden
+                            ? (window.qBittorrent.Cache.preferences.get().web_ui_session_timeout * 1000) / 2
+                            : 2000);
+                    }
                 });
     };
 
     updateMainData = () => {
         torrentsTable.updateTable();
+        if (syncRequestInProgress) {
+            syncRefreshQueued = true;
+            return;
+        }
         syncData(100);
     };
 

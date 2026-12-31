@@ -24,6 +24,7 @@ Secrets in `config.toml` are encrypted at rest.
 | `interceptor` | Stall rules, delivery mode, metadata handoff |
 | `matcher` | Size rematch folders; optional auto placement |
 | `content_dupes` | Storage surface roots, protected roots, min size, keeper rule |
+| `cross_link` | Cross-torrent duplicate-file linking (hardlink + recheck) |
 | `arr` | Sonarr / Radarr API URLs and keys (optional, read-only) |
 | `anonymity` | Proxy for debrid / downloads |
 | `updates` | GitHub owner/repo, channel, check on startup |
@@ -32,7 +33,11 @@ Secrets in `config.toml` are encrypted at rest.
 
 `interceptor.cache_only_categories` routes torrents in those categories straight to debrid caching with no local download: qbx pauses the torrent, caches it on the debrid provider, then tags it `qbx-cache-done` and leaves it paused **permanently** unless `cache_only_remove_torrent` (default `true`) deletes it once caching finishes. A cache-only torrent sitting paused in qBittorrent is expected, not stuck.
 
-`interceptor.policy_min_interval_seconds` (default `30`) sets the minimum gap between full event-driven policy passes. Sync batches can arrive every few seconds on a busy library. Batches that add or remove torrents still run at once. Manual scans ignore this setting. `0` disables the gap.
+`interceptor.policy_min_interval_seconds` (default `30`) sets the minimum gap between full event-driven policy passes. Sync batches can arrive every few seconds on a busy library. Batches that add or remove torrents still run at once. Everything else waits for the gap, including batches that only report a queueing change. Manual scans ignore this setting. The health scan bounds the wait: a skipped batch still gets a policy pass within `interceptor.health_scan_seconds`. `0` disables the gap.
+
+`interceptor.snapshot_max_age_seconds` (default `0`) sets how old the qBittorrent sync snapshot may get before scans stop trusting it. `0` derives the bound as `max(60, sync_poll_seconds * 5)`. Scans read from the snapshot while it is current, which costs no qBittorrent calls. Past the bound they fall back to the `torrents/info` API and qbx logs `sync.snapshot.stale` once. This keeps a dead `sync/maindata` loop from freezing the queue on stale data.
+
+`interceptor.sync_poll_seconds` (default `5`) sets how often qbx polls `sync/maindata`. It also sets how long a recent successful call lets qbx skip its connection probe, up to 120 seconds. Inside that window a manual scan can report success against a qBittorrent that just went down. The next poll reports the outage.
 
 `interceptor.webseed_cache_seconds` (default `300`) caches each torrent's webseed URL list for that many seconds. qbx drops the cached entry when it adds or removes webseeds for that torrent. `0` disables the cache.
 
@@ -43,6 +48,10 @@ Secrets in `config.toml` are encrypted at rest.
 `interceptor.webseed_validate_budget_per_pass` (default `10`) caps how many torrents get their webseed URLs HEAD-checked when they enter a download state or restart. Dead URLs are removed and re-resolved from debrid. `interceptor.webseed_validate_cooldown_seconds` (default `1800`) skips re-checking the same torrent inside that window. Either value at `0` disables the check.
 
 `interceptor.download_only` (default `true`) keeps qbx torrents from seeding. qbx sets share limits to ratio `0` with the Stop action when it injects webseeds and when a managed torrent completes, and it stops torrents seen seeding. `interceptor.download_only_stop_budget_per_pass` (default `50`) caps how many seeding torrents get stopped per pass.
+
+`cross_link.enabled` (default `true`) links duplicate content across torrents. When a file completes, qbx looks for same-size wanted files in other torrents, verifies the finished copy by hash, then hardlinks it into the other torrent's path. The other torrent is stopped first and started only after a recheck confirms the file. Partial data is never overwritten. Cross-filesystem links are skipped. Linked torrents get the `qbx-linked` tag and download-only share limits. The same flow backs the "Find file on disk…" action in the Control Shell torrent menu. Links are recorded in `cross-link-registry.json`; actions land in `cross-link-audit.jsonl`.
+
+`cross_link.min_size_bytes` (default `1048576`) skips files below this size. `cross_link.link_budget_per_pass` (default `5`) caps auto-link attempts per completion pass. `cross_link.recheck_timeout_seconds` (default `900`) bounds the post-link recheck wait; on timeout the torrent stays stopped.
 
 When `server.api_token` is set, mutating API routes and `/api/attention` require the `X-API-Token` header (save the same value in Control Shell → Settings → Application). `/api/health` stays public for liveness probes and exposes lean attention counts plus `attention_requires_token: true` so the Overview can prompt for a token without looking broken.
 

@@ -32,6 +32,7 @@ class DebridFile:
     size: int
     link: str          # restricted/hoster link, must be unrestricted to download
     selected: bool = True
+    direct_url: str = ""  # already-downloadable URL (e.g. myfiles.debrid.it or cached history)
 
 
 @dataclass
@@ -95,10 +96,21 @@ class DebridProvider(abc.ABC):
     """
 
     name: str = "debrid"
+    supports_myfiles: bool = False
 
     def __init__(self, api_key: str, anonymity: AnonymityConfig) -> None:
         self.api_key = api_key
         self.anonymity = anonymity
+
+    @classmethod
+    def from_config(cls, pc: Any, anonymity: AnonymityConfig) -> "DebridProvider":
+        """Build an adapter from a ``DebridProviderConfig`` instance."""
+        return cls(pc.api_key, anonymity)
+
+    @staticmethod
+    def is_quota_backoff_response(url: str, resp: httpx.Response) -> bool:
+        """Return True when an upstream response signals a provider quota backoff."""
+        return False
 
     def _client(self, *, for_download: bool = False) -> httpx.AsyncClient:
         return httpx.AsyncClient(**httpx_kwargs(self.anonymity, for_download=for_download))
@@ -170,6 +182,10 @@ class DebridProvider(abc.ABC):
     async def find_ready(self, info_hash: str) -> DebridStatus | None:
         """Return a ready account torrent for this info hash, if present."""
         return None
+
+    async def find_any(self, info_hash: str) -> DebridStatus | None:
+        """Return any account torrent for this info hash (any state)."""
+        return await self.find_ready(info_hash)
 
     async def delete(self, torrent_id: str) -> None:  # pragma: no cover - optional
         """Remove a torrent from the provider account (best-effort)."""

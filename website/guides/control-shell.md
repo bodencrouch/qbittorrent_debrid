@@ -16,6 +16,22 @@ Connection / Providers / Anonymity need **Save**. Interceptor / Matcher / Applic
 
 Deep link into matching: `/?view=match&hash=…`. Deep link into Storage: `/?view=storage`. Open WebUI is available from the command palette (and context menu).
 
+## Find file on disk
+
+The torrent context menu has **Find file on disk…**. Use it when a torrent is stuck downloading something you already have under a different name.
+
+It lists complete copies that match a wanted file by size, hashes each one, and shows them per file. Pick a row and press **Link file** to hardlink that copy into the torrent.
+
+What happens then:
+
+- qbx stops the torrent, renames its internal file to match if the names differ, then makes the hardlink.
+- It rechecks the torrent and starts it again only if the recheck confirms the file. If the recheck does not confirm, the torrent is left **stopped** on purpose — a toast says so.
+- A copy on a different filesystem is skipped. qbx does not fall back to copying.
+- A torrent that already has partial data for that file is skipped, unless the copy is byte-identical.
+- Linked torrents get the `qbx-linked` tag.
+
+qbx also does this on its own when a torrent finishes and another torrent wants the same content. Configure it under `cross_link`.
+
 ## Storage — duplicate and hardlink manager
 
 The Storage surface finds **byte-identical** copies across the roots in `content_dupes` (falling back to `matcher.folders`) and lets you reclaim their space. Grouping is content-based: files are bucketed by size, then only size collisions are hashed, so a rename never hides a duplicate and two same-size-but-different files are never grouped.

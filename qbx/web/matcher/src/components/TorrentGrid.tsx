@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { formatSize, getErrorMessage } from "@/lib/utils"
 import { ControlApi, type TorrentInfo } from "@/api/backend"
+import { LocateLinkDialog } from "@/components/LocateLinkDialog"
 import { toast } from "@/lib/toast"
 import {
   TorrentContextMenu,
@@ -44,8 +45,8 @@ const COLUMNS: ColDef[] = [
 
 const FILTERS = [
   { id: "downloading", label: "Active DL" },
-  { id: "stalledDL", label: "Stalled" },
-  { id: "queuedDL", label: "Queued" },
+  { id: "stalled_downloading", label: "Stalled" },
+  { id: "stopped", label: "Stopped" },
   { id: "completed", label: "Done" },
   { id: "all", label: "All" },
 ] as const
@@ -224,6 +225,7 @@ export const TorrentGrid = forwardRef<TorrentGridHandle, TorrentGridProps>(funct
   const [widths, setWidths] = useState<WidthMap>(() => readStoredWidths())
   const [order, setOrder] = useState<ColId[]>(() => readStoredOrder())
   const [menu, setMenu] = useState<{ torrent: TorrentInfo; x: number; y: number } | null>(null)
+  const [linkTorrent, setLinkTorrent] = useState<TorrentInfo | null>(null)
   const [selectedHashes, setSelectedHashes] = useState<Set<string>>(new Set())
   const [dragOverCol, setDragOverCol] = useState<ColId | null>(null)
   const anchorIndexRef = useRef<number | null>(null)
@@ -749,6 +751,16 @@ export const TorrentGrid = forwardRef<TorrentGridHandle, TorrentGridProps>(funct
           onActionDone?.()
         }}
         onNavigate={onNavigate}
+        onLocateLinks={(t) => setLinkTorrent(t)}
+      />
+
+      <LocateLinkDialog
+        torrent={linkTorrent}
+        onClose={() => setLinkTorrent(null)}
+        onLinked={() => {
+          void load()
+          onActionDone?.()
+        }}
       />
     </div>
   )

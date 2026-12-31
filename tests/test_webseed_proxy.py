@@ -535,3 +535,33 @@ async def test_debrid_manager_lazy_skips_unrestrict():
     assert res.files[0].url == ""
     assert res.files[0].locked_link == "https://alldebrid.com/f/a"
     assert res.files[1].locked_link == "https://alldebrid.com/f/b"
+
+
+async def test_process_torrents_runs_periodic_webseed_repair_once_per_window(tmp_path: Path):
+    from tests.test_interceptor import FakeDebrid, FakeQbt
+
+    store = ConfigStore(tmp_path)
+    store.update({
+        "configured": True,
+        "interceptor": {"enabled": True, "webseed_proxy_enabled": True},
+        "cross_link": {"enabled": False},
+        "duplicates": {"enabled": False},
+    })
+    qbt = FakeQbt([])
+    interceptor = Interceptor(store, qbt, FakeDebrid())
+    calls: list[int] = []
+
+    async def fake_repair(torrents):
+        calls.append(len(torrents))
+        return {"checked": 0, "repaired": 0, "cleaned": 0, "skipped": 0, "failed": 0, "details": []}
+
+    interceptor.repair_raw_multifile_webseeds = fake_repair  # type: ignore[method-assign]
+    await interceptor._process_torrents([], completion_source="scan")
+    assert len(calls) == 1
+    # Within 30m window -> skipped
+    await interceptor._process_torrents([], completion_source="scan")
+    assert len(calls) == 1
+    # After 30m window -> runs again
+    interceptor._last_webseed_repair_at -= 1801.0
+    await interceptor._process_torrents([], completion_source="scan")
+    assert len(calls) == 2

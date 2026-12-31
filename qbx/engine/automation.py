@@ -100,7 +100,14 @@ class Automation:
         had_task = bool(self._task and not self._task.done())
         self._stop.set()
         if self._task:
-            await asyncio.gather(self._task, return_exceptions=True)
+            self._task.cancel()
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(self._task, return_exceptions=True),
+                    timeout=4.0,
+                )
+            except asyncio.TimeoutError:
+                log.warning("automation stop: scan still running after cancel")
             self._task = None
         if had_task:
             self._emit("automation.stop", "Stopped watch-folder automation")

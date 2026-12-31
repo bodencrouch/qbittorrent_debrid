@@ -120,3 +120,243 @@
   color: var(--color-text-blue, #06c);
   font-weight: 600;
 }
+
+/* --- Live status strip -------------------------------------------------- */
+
+#qbxStatusStrip {
+  position: fixed;
+  left: 8px;
+  bottom: 8px;
+  z-index: 90000;
+  max-width: min(52vw, 560px);
+  padding: 4px 8px;
+  border-radius: 3px;
+  font: 11px/1.35 system-ui, -apple-system, sans-serif;
+  background: var(--color-background-popup, var(--color-background-default, #fff));
+  color: var(--color-text-default, #222);
+  border: 1px solid var(--color-background-hover, #999);
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#qbxStatusStrip.busy {
+  border-color: var(--color-text-blue, #06c);
+  font-weight: 600;
+}
+
+#qbxStatusStrip.failed {
+  border-color: var(--color-text-red, #c33);
+}
+
+/* --- Debrid picker ------------------------------------------------------ */
+
+.qbxPicker {
+  padding: 10px 12px;
+  font: 12px/1.4 system-ui, -apple-system, sans-serif;
+  color: var(--color-text-default, #222);
+  height: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.qbxPickerTitle {
+  font-weight: 650;
+}
+
+.qbxPickerHash {
+  opacity: 0.7;
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+}
+
+.qbxPickerStatus {
+  padding: 6px 8px;
+  border-radius: 3px;
+  background: var(--color-background-hover, #eee);
+}
+
+.qbxPickerStatus.busy {
+  outline: 1px solid var(--color-text-blue, #06c);
+}
+
+.qbxPickerList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow: auto;
+  flex: 1;
+}
+
+.qbxPickerCard {
+  border: 1px solid var(--color-background-hover, #999);
+  border-radius: 4px;
+  padding: 8px;
+}
+
+.qbxPickerCard.present {
+  border-color: var(--color-text-orange, #e80);
+}
+
+.qbxPickerCard.ready {
+  border-color: var(--color-text-green, #2a2);
+}
+
+.qbxPickerCardTitle {
+  font-weight: 650;
+}
+
+.qbxPickerCardMeta {
+  opacity: 0.8;
+  font-size: 11px;
+  margin: 3px 0 6px;
+}
+
+.qbxPickerCardActions {
+  display: flex;
+  gap: 6px;
+}
+
+.qbxPickerCardActions button,
+.qbxFileExpand {
+  padding: 3px 10px;
+  border-radius: 3px;
+  border: 1px solid var(--color-background-hover, #999);
+  background: var(--color-background-popup, var(--color-background-default, #fff));
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+
+.qbxPickerLog {
+  max-height: 110px;
+  overflow: auto;
+  font: 11px/1.35 ui-monospace, monospace;
+  border-top: 1px solid var(--color-background-hover, #999);
+  padding-top: 6px;
+}
+
+.qbxPickerLogLine.error {
+  color: var(--color-text-red, #c33);
+}
+
+/* --- HTTP Sources health marks ------------------------------------------ */
+
+.qbxHealthCell {
+  width: 28px;
+  text-align: center;
+  vertical-align: middle;
+}
+
+.qbxHealthMark {
+  display: inline-block;
+  min-width: 1.1em;
+  font-weight: 700;
+}
+
+.qbxHealthMark--ok {
+  color: var(--color-text-green, #2a2);
+}
+
+.qbxHealthMark--dead {
+  color: var(--color-text-red, #c33);
+}
+
+.qbxHealthMark--checking,
+.qbxHealthMark--unknown {
+  color: var(--color-text-orange, #e80);
+}
+
+/* --- Content tab cross-torrent ------------------------------------------ */
+
+.qbxFileExpand {
+  margin-right: 4px;
+  padding: 0 5px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.qbxFileOcc {
+  padding: 6px 8px 8px 28px;
+  font: 11px/1.4 system-ui, -apple-system, sans-serif;
+}
+
+.qbxFileOccEmpty {
+  opacity: 0.7;
+  font-style: italic;
+}
+
+.qbxFileOccRow {
+  display: grid;
+  grid-template-columns: 3em minmax(8em, 1fr) minmax(8em, 2fr);
+  gap: 8px;
+  padding: 2px 0;
+  cursor: pointer;
+}
+
+.qbxFileOccRow:hover {
+  background: var(--color-background-hover, #eee);
+}
+
+.qbxFileOccPct {
+  font-weight: 650;
+  color: var(--color-text-green, #2a2);
+}
+
+.qbxFileOccPath {
+  opacity: 0.75;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, monospace;
+}
+
+.qbxProgressTd {
+  position: relative;
+}
+
+.qbxCrossFill {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  height: 12px;
+  background: rgba(232, 136, 0, 0.55);
+  pointer-events: none;
+  z-index: 2;
+  border-radius: 1px;
+}
+
+.qbxHealthMark {
+  margin-right: 6px;
+}
+
+tr.qbxFileOpen td {
+  background: var(--color-background-hover, rgb(0 0 0 / 8%));
+}
+
+.qbxFileLocPanel {
+  border-top: 1px solid var(--color-background-hover, #999);
+  padding: 8px 10px;
+  max-height: 160px;
+  overflow: auto;
+  background: var(--color-background-popup, var(--color-background-default, #fff));
+}
+
+.qbxFileLocTitle {
+  font: 11px/1.3 system-ui, -apple-system, sans-serif;
+  font-weight: 650;
+  margin-bottom: 4px;
+  opacity: 0.85;
+}
+
+.qbxFileLocCurrent {
+  font: 11px/1.3 ui-monospace, monospace;
+  margin-bottom: 4px;
+}
+
+.qbxFileLocBody {
+  font: 11px/1.4 system-ui, -apple-system, sans-serif;
+}

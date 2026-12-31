@@ -184,7 +184,7 @@ async def _attention_for_state(state: AppState) -> dict:
 
 
 async def _torrent_attention(state: AppState) -> list | None:
-    from .attention import _matcher_failed_torrent_items, _qbx_paused_torrent_items, _stalled_torrent_items
+    from .attention import build_torrent_attention
 
     now = time.time()
     if (now - state.torrent_attention_checked_at) < TORRENT_ATTENTION_STALE_SEC:
@@ -194,13 +194,21 @@ async def _torrent_attention(state: AppState) -> list | None:
     # has OOM'd qBittorrent. The interceptor snapshot is the same data the
     # sync loop already maintains.
     torrents: list | None = None
-    snap = getattr(state.interceptor, "_snapshot_torrents", None) if state.interceptor else None
-    if callable(snap):
+    snapshot = getattr(state.interceptor, "snapshot", None) if state.interceptor else None
+    if snapshot is not None:
         try:
-            torrents = snap()
+            torrents = snapshot.torrents()
         except Exception:
             log.debug("torrent attention snapshot failed", exc_info=True)
             return state.torrent_attention_cache
+    elif state.interceptor is not None:
+        legacy_snap = getattr(state.interceptor, "_snapshot_torrents", None)
+        if callable(legacy_snap):
+            try:
+                torrents = legacy_snap()
+            except Exception:
+                log.debug("torrent attention snapshot failed", exc_info=True)
+                return state.torrent_attention_cache
     if torrents is None:
         return state.torrent_attention_cache
     state.torrent_attention_checked_at = now
@@ -208,20 +216,14 @@ async def _torrent_attention(state: AppState) -> list | None:
         state.torrent_attention_cache = None
         return None
     cfg = state.store.config.interceptor
-    threshold = max(cfg.stalled_min_minutes, 5) * 60
-    result = _stalled_torrent_items(torrents, stalled_threshold_sec=threshold)
-    result += _qbx_paused_torrent_items(
+    result = build_torrent_attention(
         torrents,
-        idle_threshold_sec=threshold,
+        stalled_threshold_sec=max(cfg.stalled_min_minutes, 5) * 60,
         state_lookup=state.interceptor.torrent_recovery_state if state.interceptor else None,
         local_only_categories=set(cfg.local_only_categories),
         cache_only_categories=set(cfg.cache_only_categories),
         include_local_only=cfg.attention_include_local_only,
-    )
-    result += _matcher_failed_torrent_items(
-        torrents,
         skip_streak_threshold=state.store.config.matcher.placement_terminal_skip_threshold,
-        state_lookup=state.interceptor.torrent_recovery_state if state.interceptor else None,
     )
     state.torrent_attention_cache = result
     return result
@@ -487,9 +489,10 @@ def _enrich_torrent(t: dict, interceptor: Interceptor) -> dict:
 
 
 def _snapshot_torrent_name(state: AppState, torrent_hash: str) -> str:
-    snap = getattr(state.interceptor, "_sync_torrents", {}) or {}
-    row = snap.get(torrent_hash) or snap.get(torrent_hash.lower()) or {}
-    return str(row.get("name") or "")
+    snapshot = getattr(state.interceptor, "snapshot", None) if state.interceptor else None
+    if snapshot is not None:
+        return snapshot.torrent_name(torrent_hash)
+    return ""
 
 
 def _register_routes(app: FastAPI) -> None:
@@ -1059,39 +1062,7 @@ def _register_routes(app: FastAPI) -> None:
         """Live per-provider presence for this info hash. Never add a magnet."""
         state: AppState = request.app.state.qbx
         overlay = state.interceptor.overlay_for(torrent_hash)
-        lookups = await state.debrid.lookup_hash(torrent_hash)
-        by_name = {str(row.get("provider")): row for row in lookups}
-        providers = []
-        for pc in sorted(state.store.config.providers, key=lambda p: p.priority):
-            row = by_name.get(pc.name) or {}
-            if not pc.enabled or not pc.api_key:
-                providers.append({
-                    "provider": pc.name,
-                    "enabled": False,
-                    "present": False,
-                    "state": "disabled",
-                    "error": "",
-                    "progress": 0.0,
-                    "torrent_id": "",
-                    "filename": "",
-                    "files": 0,
-                    "priority": pc.priority,
-                    "has_key": bool(pc.api_key),
-                })
-                continue
-            providers.append({
-                "provider": pc.name,
-                "enabled": True,
-                "present": bool(row.get("present")),
-                "state": row.get("state") or "absent",
-                "error": row.get("error") or "",
-                "progress": float(row.get("progress") or 0),
-                "torrent_id": row.get("torrent_id") or "",
-                "filename": row.get("filename") or "",
-                "files": int(row.get("files") or 0),
-                "priority": pc.priority,
-                "has_key": True,
-            })
+        providers = await state.debrid.provider_status_rows(torrent_hash)
         return {
             "hash": torrent_hash,
             "name": _snapshot_torrent_name(state, torrent_hash),
@@ -1207,8 +1178,8 @@ def _register_routes(app: FastAPI) -> None:
     async def crosslink_sweep(request: Request):
         state: AppState = request.app.state.qbx
         torrents: list[dict] | None = None
-        if state.interceptor and state.interceptor._snapshot_ready():
-            torrents = state.interceptor._snapshot_torrents()
+        if state.interceptor and state.interceptor.snapshot.ready():
+            torrents = state.interceptor.snapshot.torrents()
         if torrents is None:
             try:
                 torrents = await state.qbt.torrents()
@@ -1623,8 +1594,8 @@ def _register_routes(app: FastAPI) -> None:
     @app.post("/api/webseed-proxy/repair", dependencies=[guard])
     async def webseed_proxy_repair(request: Request):
         state: AppState = request.app.state.qbx
-        if state.interceptor._snapshot_ready():
-            torrents = state.interceptor._snapshot_torrents()
+        if state.interceptor.snapshot.ready():
+            torrents = state.interceptor.snapshot.torrents()
         else:
             try:
                 torrents = await state.qbt.torrents()

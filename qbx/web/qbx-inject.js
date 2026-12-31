@@ -207,16 +207,279 @@
     showQbxTab("overview", hash);
   }
 
+  function refreshTransferList() {
+    try {
+      if (typeof window.updateMainData === "function") window.updateMainData();
+    } catch (_) {}
+  }
+
+  const PROVIDER_LABELS = {
+    realdebrid: "Real-Debrid",
+    alldebrid: "AllDebrid",
+    premiumize: "Premiumize",
+  };
+
+  function providerLabel(name) {
+    return PROVIDER_LABELS[name] || name;
+  }
+
+  function stateLabel(state) {
+    const map = {
+      ready: "Ready on provider",
+      downloading: "Downloading on provider",
+      queued: "Queued on provider",
+      error: "Provider error",
+      absent: "Not on this provider",
+      disabled: "Disabled in qbx",
+      unknown: "Unknown",
+    };
+    return map[state] || state || "—";
+  }
+
+  function openDebridPicker(hashes) {
+    hashes = hashes || selectedHashes();
+    if (!hashes.length) {
+      toast("Select a torrent first", "error");
+      return;
+    }
+    const hash = hashes[0];
+    const id = "qbxDebridPicker";
+    if (document.getElementById(id)) {
+      try {
+        MochaUI.focusWindow(document.getElementById(id));
+      } catch (_) {}
+      return;
+    }
+    if (!window.MochaUI || typeof MochaUI.Window !== "function") {
+      toast("qbx integration not ready yet", "error");
+      return;
+    }
+    const html = [
+      '<div class="qbxPicker">',
+      '<div class="qbxPickerHead">',
+      '<div class="qbxPickerTitle">Send to debrid</div>',
+      '<div class="qbxPickerHash" id="qbxPickerHash"></div>',
+      "</div>",
+      '<div class="qbxPickerStatus" id="qbxPickerLive">Looking up providers…</div>',
+      '<div class="qbxPickerList" id="qbxPickerList"></div>',
+      '<div class="qbxPickerLog" id="qbxPickerLog"></div>',
+      "</div>",
+    ].join("");
+    try {
+      new MochaUI.Window({
+        id: id,
+        title: "qbx: Send to debrid",
+        loadMethod: "html",
+        content: html,
+        width: 520,
+        height: 420,
+        closable: true,
+        maximizable: false,
+        onCloseComplete: function () {
+          if (pickerTimer) {
+            clearInterval(pickerTimer);
+            pickerTimer = 0;
+          }
+        },
+      });
+    } catch (err) {
+      toast("Could not open debrid picker", "error", String((err && err.message) || err));
+      return;
+    }
+    const hashEl = document.getElementById("qbxPickerHash");
+    if (hashEl) {
+      hashEl.textContent =
+        (hashes.length > 1 ? hashes.length + " torrents · first " : "") + hash.slice(0, 16) + "…";
+    }
+    lastPickerJson = "";
+    pickerLogged = false;
+    void runDebridPicker(hash, hashes);
+  }
+
+  let pickerTimer = 0;
+  let pickerSince = 0;
+  let lastPickerJson = "";
+  let pickerLogged = false;
+
+  function pickerLog(message, level) {
+    const log = document.getElementById("qbxPickerLog");
+    if (!log) return;
+    const line = document.createElement("div");
+    line.className = "qbxPickerLogLine" + (level ? " " + level : "");
+    const ts = new Date().toLocaleTimeString();
+    line.textContent = ts + "  " + message;
+    log.appendChild(line);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function renderProviderCards(data, hashes) {
+    const list = document.getElementById("qbxPickerList");
+    const live = document.getElementById("qbxPickerLive");
+    if (!list) return;
+    const overlay = (data && data.overlay) || {};
+    if (live) {
+      const bits = [];
+      if (overlay.qbx_inflight) bits.push("qbx is working on this torrent now");
+      if (overlay.qbx_debrid_phase) bits.push("phase: " + overlay.qbx_debrid_phase);
+      if (overlay.qbx_status && overlay.qbx_status !== "idle") bits.push("qbx: " + overlay.qbx_status);
+      if (overlay.qbx_reason) bits.push(overlay.qbx_reason);
+      live.textContent = bits.join(" · ") || "Choose a provider. Status below is live from the provider APIs.";
+      live.className = "qbxPickerStatus" + (overlay.qbx_inflight ? " busy" : "");
+    }
+    const snap = JSON.stringify(data && data.providers);
+    if (snap === lastPickerJson && list.childNodes.length) {
+      return;
+    }
+    lastPickerJson = snap;
+    list.innerHTML = "";
+    const providers = (data && data.providers) || [];
+    if (!providers.length) {
+      const empty = document.createElement("div");
+      empty.className = "qbxPickerEmpty";
+      empty.textContent = "No debrid providers configured.";
+      list.appendChild(empty);
+      return;
+    }
+    providers.forEach(function (p) {
+      const card = document.createElement("div");
+      card.className = "qbxPickerCard" + (p.present ? " present" : "") + (p.state === "ready" ? " ready" : "");
+      const title = document.createElement("div");
+      title.className = "qbxPickerCardTitle";
+      const check = p.state === "ready" ? " ✓" : p.present ? " ●" : "";
+      title.textContent = providerLabel(p.provider) + check;
+      const meta = document.createElement("div");
+      meta.className = "qbxPickerCardMeta";
+      const parts = [stateLabel(p.state)];
+      if (p.present && p.progress) parts.push(Math.round(p.progress) + "%");
+      if (p.filename) parts.push(p.filename);
+      if (p.error) parts.push(p.error);
+      if (!p.enabled) parts.push("enable it in qbx Settings to use it");
+      meta.textContent = parts.filter(Boolean).join(" · ");
+      const actions = document.createElement("div");
+      actions.className = "qbxPickerCardActions";
+      if (p.enabled) {
+        const send = document.createElement("button");
+        send.type = "button";
+        send.textContent = p.state === "ready" ? "Use this provider" : "Send here";
+        send.addEventListener("click", function () {
+          void sendToProvider(p.provider, hashes);
+        });
+        actions.appendChild(send);
+        if (p.state === "ready") {
+          const refresh = document.createElement("button");
+          refresh.type = "button";
+          refresh.textContent = "Refresh HTTP sources";
+          refresh.addEventListener("click", function () {
+            void refreshFromProvider(p.provider, hashes[0]);
+          });
+          actions.appendChild(refresh);
+        }
+      }
+      card.appendChild(title);
+      card.appendChild(meta);
+      card.appendChild(actions);
+      list.appendChild(card);
+    });
+  }
+
+  async function runDebridPicker(hash, hashes) {
+    pickerLog("Checking which providers already have " + hash.slice(0, 10) + "…");
+    if (pickerTimer) clearInterval(pickerTimer);
+    pickerTimer = setInterval(function () {
+      if (!document.getElementById("qbxDebridPicker")) {
+        clearInterval(pickerTimer);
+        pickerTimer = 0;
+        return;
+      }
+      void pollPicker(hash, hashes);
+    }, 2000);
+    void pollPicker(hash, hashes);
+  }
+
+  let pickerPollInflight = false;
+  async function pollPicker(hash, hashes) {
+    if (pickerPollInflight) return;
+    pickerPollInflight = true;
+    try {
+      const [status, events] = await Promise.all([
+        api("/api/torrents/" + encodeURIComponent(hash) + "/debrid-status"),
+        api("/api/events/recent?hash=" + encodeURIComponent(hash) + "&since=" + pickerSince),
+      ]);
+      renderProviderCards(status, hashes);
+      if (!pickerLogged) {
+        pickerLogged = true;
+        const present = ((status && status.providers) || []).filter(function (p) { return p.present; });
+        if (present.length) {
+          pickerLog(present.map(function (p) { return providerLabel(p.provider) + ": " + stateLabel(p.state); }).join(" · "));
+        } else {
+          pickerLog("Not cached on any enabled provider yet.");
+        }
+      }
+      (events.events || []).forEach(function (ev) {
+        pickerSince = Math.max(pickerSince, Number(ev.id) || 0);
+        if (ev.message) pickerLog(ev.message);
+      });
+      if (events.last_event_id) pickerSince = Math.max(pickerSince, events.last_event_id);
+    } catch (err) {
+      pickerLog(String((err && err.message) || err), "error");
+    } finally {
+      pickerPollInflight = false;
+    }
+  }
+
+  async function sendToProvider(provider, hashes) {
+    pickerLog("Sending " + hashes.length + " torrent(s) to " + providerLabel(provider) + "…");
+    const results = [];
+    for (let i = 0; i < hashes.length; i++) {
+      try {
+        const res = await api("/api/torrents/" + encodeURIComponent(hashes[i]) + "/intercept", {
+          method: "POST",
+          body: JSON.stringify({ provider: provider }),
+        });
+        results.push(res);
+        pickerLog(
+          (res && res.accepted ? "Queued " : "Not queued ") + hashes[i].slice(0, 10) +
+            (res && res.reason ? " (" + res.reason + ")" : ""),
+        );
+      } catch (err) {
+        pickerLog(hashes[i].slice(0, 10) + ": " + ((err && err.message) || err), "error");
+      }
+    }
+    toast("Send to " + providerLabel(provider), "success", hashes.length + " torrent(s)");
+    refreshTransferList();
+  }
+
+  async function refreshFromProvider(provider, hash) {
+    pickerLog("Refreshing HTTP sources from " + providerLabel(provider) + "…");
+    try {
+      const res = await api("/api/torrents/" + encodeURIComponent(hash) + "/webseeds/refresh", {
+        method: "POST",
+        body: JSON.stringify({ provider: provider }),
+      });
+      if (res && res.ok) {
+        pickerLog("Injected " + res.added + " URL(s) from " + providerLabel(res.provider));
+        toast("HTTP sources refreshed", "success", providerLabel(res.provider) + " · " + res.added + " URL(s)");
+      } else {
+        pickerLog("Provider does not have this hash cached (" + ((res && res.reason) || "not_cached") + ")", "error");
+      }
+    } catch (err) {
+      reportError(err);
+      pickerLog(String((err && err.message) || err), "error");
+    }
+    refreshTransferList();
+  }
+
   /**
    * One definition per per-torrent action, shared by the context menu, the
    * toolbar, and bulk execution. `multi: true` actions run over the whole
    * selection; the rest require exactly one torrent and open a window.
    */
   const QBX_TORRENT_ACTIONS = [
-    { id: "qbxDebrid", label: "Send to debrid", multi: true, run: (h) => postAction(h, "intercept") },
+    { id: "qbxDebrid", label: "Send to debrid…", special: "debridPicker" },
     { id: "qbxRetry", label: "Retry failed debrid", multi: true, run: (h) => postAction(h, "retry") },
     { id: "qbxNudge", label: "Nudge", multi: true, run: (h) => postAction(h, "nudge") },
     { id: "qbxSkip", label: "Skip auto-debrid", multi: true, run: (h) => postAction(h, "skip-auto") },
+    { id: "qbxRefreshSeeds", label: "Refresh HTTP sources", special: "refreshSeeds" },
     { id: "qbxMatch", label: "Match files…", window: "match" },
     { id: "qbxDebridDetails", label: "Debrid details…", window: "debrid" },
     { id: "qbxReveal", label: "Reveal in file manager", run: (h) => revealInFileManager(h) },
@@ -249,6 +512,7 @@
         String((failed[0].reason && failed[0].reason.message) || failed[0].reason),
       );
     }
+    refreshTransferList();
   }
 
   function runTorrentAction(id) {
@@ -259,6 +523,33 @@
     const hashes = selectedHashes();
     if (item.special === "openShell") {
       openShell(hashes[0] || "");
+      return;
+    }
+    if (item.special === "debridPicker") {
+      openDebridPicker(hashes);
+      return;
+    }
+    if (item.special === "refreshSeeds") {
+      if (!hashes[0]) {
+        toast("Select a torrent first", "error");
+        return;
+      }
+      void (async function () {
+        try {
+          const res = await api("/api/torrents/" + encodeURIComponent(hashes[0]) + "/webseeds/refresh", {
+            method: "POST",
+            body: "{}",
+          });
+          if (res && res.ok) {
+            toast("HTTP sources refreshed", "success", (res.provider || "") + " · " + res.added + " URL(s)");
+          } else {
+            toast("Not cached on any provider", "warning", (res && res.reason) || "");
+          }
+          refreshTransferList();
+        } catch (err) {
+          reportError(err);
+        }
+      })();
       return;
     }
     if (item.window) {
@@ -609,6 +900,7 @@
 
     wrapSelectionSync();
     watchTheme();
+    installStatusStrip();
 
     if (localStorage.getItem(QBX_TAB_ACTIVE_KEY) === "1") {
       setTimeout(function () {
@@ -770,7 +1062,10 @@
       const n = selectedHashes().length;
       QBX_TORRENT_ACTIONS.forEach(function (item) {
         try {
-          tl.contextMenu.setEnabled(item.id, item.multi ? n >= 1 : n === 1);
+          let on = n === 1;
+          if (item.multi || item.special === "debridPicker" || item.special === "refreshSeeds") on = n >= 1;
+          if (item.special === "openShell") on = true;
+          tl.contextMenu.setEnabled(item.id, on);
         } catch (_) {}
       });
     };
@@ -908,6 +1203,7 @@
     if (!contextMenuAttached) contextMenuAttached = addContextMenuItems();
     installMenubar();
     fixFiltersPanelVisibility();
+    installStatusStrip();
   }
 
   if (document.readyState === "loading") {
@@ -960,6 +1256,60 @@
     );
     if (row) row.scrollIntoView({ block: "nearest" });
   }
+
+  function installStatusStrip() {
+    if (document.getElementById("qbxStatusStrip")) return;
+    const desktop = document.getElementById("desktop") || document.body;
+    const strip = document.createElement("div");
+    strip.id = "qbxStatusStrip";
+    strip.textContent = "qbx: select a torrent for live debrid status";
+    desktop.appendChild(strip);
+    setInterval(function () {
+      void refreshStatusStrip();
+    }, 3000);
+    refreshStatusStrip();
+  }
+
+  let stripInflight = false;
+  async function refreshStatusStrip() {
+    const el = document.getElementById("qbxStatusStrip");
+    if (!el) return;
+    const hash = firstHash();
+    if (!hash) {
+      el.textContent = "qbx: select a torrent for live debrid status";
+      el.className = "";
+      return;
+    }
+    if (stripInflight) return;
+    stripInflight = true;
+    try {
+      const data = await api("/api/torrents/" + encodeURIComponent(hash) + "/qbx");
+      const bits = ["qbx"];
+      if (data.qbx_inflight) bits.push("WORKING");
+      if (data.qbx_status && data.qbx_status !== "idle") bits.push(data.qbx_status);
+      if (data.qbx_debrid_phase) bits.push(data.qbx_debrid_phase);
+      if (data.qbx_debrid_provider) bits.push(data.qbx_debrid_provider);
+      if (data.qbx_reason) bits.push(data.qbx_reason);
+      bits.push(hash.slice(0, 8));
+      el.textContent = bits.join(" · ");
+      el.className = data.qbx_inflight ? "busy" : data.qbx_status === "failed" ? "failed" : "";
+    } catch (_) {
+      el.textContent = "qbx: status unavailable";
+    } finally {
+      stripInflight = false;
+    }
+  }
+
+  window.qbxHost = {
+    api: api,
+    toast: toast,
+    token: token,
+    headers: headers,
+    selectedHashes: selectedHashes,
+    firstHash: firstHash,
+    selectHash: selectTorrentRow,
+    refreshList: refreshTransferList,
+  };
 
   window.addEventListener("message", function (ev) {
     if (ev.origin !== window.location.origin) return;

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from ..qbt import QbtClient
+from .disk_index import scan_roots
 
 log = logging.getLogger("qbx.matcher")
 
@@ -97,20 +98,11 @@ def index_disk_files(files: list[dict] | list[DiskFile]) -> dict[int, list[DiskF
 
 def scan_directory(root: Path) -> dict[int, list[DiskFile]]:
     """Recursively index files under *root* by size."""
-    index: dict[int, list[DiskFile]] = {}
-    root = root.expanduser().resolve()
-    if not root.is_dir():
-        return index
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
-        try:
-            size = path.stat().st_size
-        except OSError:
-            continue
-        entry = DiskFile(path=path, size=size, name=path.name)
-        index.setdefault(size, []).append(entry)
-    return index
+    raw_index = scan_roots([root])
+    return {
+        size: [DiskFile(path=item.path, size=item.size, name=item.name) for item in items]
+        for size, items in raw_index.items()
+    }
 
 
 def _same_extension(torrent_name: str, disk_name: str) -> bool:

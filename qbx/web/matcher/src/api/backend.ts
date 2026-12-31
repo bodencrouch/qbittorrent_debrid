@@ -142,6 +142,26 @@ export type MatchInfo = {
   link_type?: string | null;
 };
 
+export type LinkCandidate = {
+  file_index: number;
+  torrent_file: { index: number; name: string; size: number; progress: number };
+  on_disk_path: string;
+  size: number;
+  source: "torrent" | "disk";
+  source_hash?: string;
+  digest?: string;
+  digest_confirmed: boolean;
+};
+
+export type LinkOutcome = {
+  ok: boolean;
+  reason: string;
+  target_hash: string;
+  target_index: number;
+  target_path?: string;
+  bytes?: number;
+};
+
 export type HealthInfo = {
   ok: boolean;
   configured: boolean;
@@ -749,6 +769,20 @@ export const ControlApi = {
     });
   },
 
+  locateLinks(hash: string): Promise<{ hash: string; candidates: LinkCandidate[] }> {
+    return api(`/api/torrents/${encodeURIComponent(hash)}/locate-links`, {
+      method: "POST",
+      body: "{}",
+    });
+  },
+
+  applyLink(hash: string, fileIndex: number, sourcePath: string): Promise<LinkOutcome> {
+    return api(`/api/torrents/${encodeURIComponent(hash)}/apply-link`, {
+      method: "POST",
+      body: JSON.stringify({ file_index: fileIndex, source_path: sourcePath }),
+    });
+  },
+
   interceptorStart(): Promise<{ running: boolean }> {
     return api("/api/interceptor/start", { method: "POST" });
   },
@@ -766,7 +800,18 @@ export const ControlApi = {
   },
 
   updateConfig(patch: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return api("/api/config", { method: "POST", body: JSON.stringify(patch) });
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 25000);
+    return api("/api/config", {
+      method: "POST",
+      body: JSON.stringify(patch),
+      signal: ctrl.signal,
+    }).catch((err) => {
+      if (err && (err as { name?: string }).name === "AbortError") {
+        throw new Error("Save timed out — qbx was busy. Try again.");
+      }
+      throw err;
+    }).finally(() => window.clearTimeout(timer));
   },
 
   version(): Promise<VersionInfo> {

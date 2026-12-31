@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from pathlib import Path
@@ -308,6 +309,54 @@ def test_hard_config_patch_rebinds_qbt(tmp_path):
         assert store.config.qbt.url == "http://127.0.0.1:9090"
 
 
+def test_hard_config_patch_emits_save_events_and_survives_slow_teardown(tmp_path, monkeypatch):
+    import qbx.server as server_mod
+
+    monkeypatch.setattr(server_mod, "CONFIG_STOP_TIMEOUT", 0.2)
+    monkeypatch.setattr(server_mod, "CONFIG_ACLOSE_TIMEOUT", 0.2)
+
+    store = ConfigStore(tmp_path)
+    store.update({
+        "configured": True,
+        "interceptor": {"enabled": False, "manage_without_debrid": False},
+        "qbt": {"url": "http://127.0.0.1:8080"},
+    })
+    app = create_app(store)
+    with TestClient(app) as client:
+        state = client.app.state.qbx
+
+        async def hang():
+            await asyncio.sleep(60)
+
+        interceptor = state.interceptor
+        automation = state.automation
+        old_qbt = state.qbt
+        orig_i_stop = interceptor.stop
+        orig_a_stop = automation.stop
+        orig_aclose = old_qbt.aclose
+        interceptor.stop = hang  # type: ignore[method-assign]
+        automation.stop = hang  # type: ignore[method-assign]
+        old_qbt.aclose = hang  # type: ignore[method-assign]
+        started = time.monotonic()
+        try:
+            res = client.post("/api/config", json={"qbt": {"url": "http://127.0.0.1:9090"}})
+        finally:
+            interceptor.stop = orig_i_stop  # type: ignore[method-assign]
+            automation.stop = orig_a_stop  # type: ignore[method-assign]
+            try:
+                old_qbt.aclose = orig_aclose  # type: ignore[method-assign]
+            except Exception:
+                pass
+        elapsed = time.monotonic() - started
+        assert res.status_code == 200
+        messages = [e["message"] for e in state.events.history if e.get("kind") == "config.save"]
+        assert any("Writing config to disk" in m for m in messages)
+        assert any("Stopping interceptor" in m for m in messages)
+        assert any("Save complete" in m for m in messages)
+        assert elapsed < 5
+        assert store.config.qbt.url == "http://127.0.0.1:9090"
+
+
 def test_soft_config_preserves_redacted_secrets(tmp_path):
     store = ConfigStore(tmp_path)
     store.update({
@@ -462,6 +511,9 @@ def test_torrent_control_endpoints_queue_without_blocking(tmp_path):
         async def remove_webseeds(self, h, urls):
             return None
 
+        async def files(self, h):
+            return [{"index": 0, "name": "Movie.mkv", "size": 10, "progress": 0.2, "priority": 1}]
+
         async def torrent_properties(self, h):
             return {"hash": h}
 
@@ -470,8 +522,8 @@ def test_torrent_control_endpoints_queue_without_blocking(tmp_path):
         state.qbt = FakeQbt()
         state.interceptor._qbt = FakeQbt()
 
-        async def fake_force(h):
-            return {"accepted": True, "hash": h, "queued": True}
+        async def fake_force(h, provider=None):
+            return {"accepted": True, "hash": h, "queued": True, "provider": provider}
 
         async def fake_skip(h):
             return {"ok": True, "hash": h, "tag": "qbx-skip"}
@@ -484,11 +536,78 @@ def test_torrent_control_endpoints_queue_without_blocking(tmp_path):
         state.interceptor.retry_torrent = fake_retry
 
         assert client.post("/api/torrents/abc123/intercept").json()["accepted"] is True
+        picked = client.post("/api/torrents/abc123/intercept", json={"provider": "realdebrid"}).json()
+        assert picked["accepted"] is True
+        assert picked.get("provider") == "realdebrid"
         assert client.post("/api/torrents/abc123/skip-auto").json()["ok"] is True
         assert client.post("/api/torrents/abc123/retry").json()["ok"] is True
         assert client.post("/api/torrents/abc123/nudge").json()["accepted"] is True
         ws = client.get("/api/torrents/abc123/webseeds").json()
         assert ws["webseeds"][0]["url"].startswith("http")
+
+        async def fake_probe(urls):
+            return [{"url": u, "ok": True, "dead": False, "status_code": 200, "latency_ms": 5, "method": "HEAD", "error": ""} for u in urls]
+
+        async def fake_lookup(info_hash):
+            return [{"provider": "alldebrid", "present": True, "state": "ready", "error": "", "progress": 100, "torrent_id": "t1", "filename": "x", "files": 1}]
+
+        async def fake_files(h):
+            return [{"index": 0, "name": "Movie.mkv", "size": 10, "progress": 0.2, "priority": 1}]
+
+        state.interceptor.probe_webseed_urls = fake_probe
+        state.debrid.lookup_hash = fake_lookup
+        state.qbt.files = fake_files
+        state.interceptor._qbt.files = fake_files
+        health = client.get("/api/torrents/abc123/webseeds/health").json()
+        assert health["sources"][0]["ok"] is True
+        status = client.get("/api/torrents/abc123/debrid-status").json()
+        assert "providers" in status
+        overlay = client.get("/api/torrents/abc123/qbx").json()
+        assert overlay["hash"] == "abc123"
+        locs = client.get("/api/torrents/abc123/file-locations").json()
+        assert locs["files"][0]["name"] == "Movie.mkv"
+        recent = client.get("/api/events/recent", params={"hash": "abc123"}).json()
+        assert "events" in recent
+
+
+def test_interceptor_enabled_patch_does_not_rebind_qbt(tmp_path):
+    store = ConfigStore(tmp_path)
+    store.update({
+        "configured": True,
+        "interceptor": {"enabled": False, "manage_without_debrid": False},
+    })
+    app = create_app(store)
+    with TestClient(app) as client:
+        state = client.app.state.qbx
+        qbt_before = state.qbt
+        stop_calls = {"n": 0}
+
+        async def counting_stop():
+            stop_calls["n"] += 1
+
+        state.interceptor.stop = counting_stop  # type: ignore[method-assign]
+        res = client.post("/api/config", json={"interceptor": {"enabled": False}})
+        assert res.status_code == 200
+        assert stop_calls["n"] == 1
+        assert client.app.state.qbx.qbt is qbt_before
+
+
+def test_qbt_categories_uses_categories_api(tmp_path):
+    store = ConfigStore(tmp_path)
+    store.update({
+        "configured": True,
+        "interceptor": {"enabled": False, "manage_without_debrid": False},
+    })
+    app = create_app(store)
+
+    class FakeQbt:
+        async def categories(self):
+            return {"movies": {"savePath": "/m"}, "tv": {"savePath": "/t"}}
+
+    with TestClient(app) as client:
+        client.app.state.qbx.qbt = FakeQbt()
+        res = client.get("/api/qbt/categories").json()
+        assert res["categories"] == ["movies", "tv"]
 
 
 async def test_resolve_magnet_runs_metadata_handoff_before_webseeds(tmp_path, monkeypatch):
@@ -1118,14 +1237,18 @@ def test_contract_snooze_rejects_hard_check(tmp_path):
         assert "hard" in res.json()["detail"].lower()
 
 
+def _snapshot_interceptor(rows, recovery=None):
+    return SimpleNamespace(
+        torrent_recovery_state=recovery or (lambda h: {}),
+        _snapshot_torrents=lambda category=None: list(rows),
+    )
+
+
 async def test_torrent_attention_is_cached_across_rapid_polls(tmp_path):
     """/api/health is polled every 5-10s by several surfaces at once (shell
-    poll, injected-script menu label, every open tab/window). Each call used
-    to re-fetch and re-scan the full torrent list from qBittorrent on every
-    single call — fine against an empty test instance, but a multi-second
-    round trip against a real library of thousands of torrents, repeated by
-    every concurrent poller. Confirm repeated calls within the TTL window
-    reuse the cached result instead of re-querying qBittorrent.
+    poll, injected-script menu label, every open tab/window). Attention must
+    read the interceptor snapshot — never torrents/info?filter=all — and
+    reuse the cached result inside the TTL window.
     """
     from qbx.server import AppState, _torrent_attention
 
@@ -1133,12 +1256,51 @@ async def test_torrent_attention_is_cached_across_rapid_polls(tmp_path):
     store.update({"configured": True})
 
     call_count = 0
+    rows = [{"hash": "abc123", "name": "test", "state": "stalledDL", "last_activity": 0}]
 
     class FakeQbt:
         async def torrents(self, **kwargs):
+            raise AssertionError(f"attention must not call torrents/info ({kwargs})")
+
+    class CountingInterceptor:
+        def torrent_recovery_state(self, h):
+            return {}
+
+        def _snapshot_torrents(self, category=None):
             nonlocal call_count
             call_count += 1
-            return [{"hash": "abc123", "name": "test", "state": "stalledDL", "last_activity": 0}]
+            return list(rows)
+
+    state = AppState(
+        store=store,
+        qbt=FakeQbt(),
+        debrid=None,  # type: ignore[arg-type]
+        interceptor=CountingInterceptor(),  # type: ignore[arg-type]
+        automation=None,  # type: ignore[arg-type]
+        events=None,  # type: ignore[arg-type]
+        logs=None,  # type: ignore[arg-type]
+        boot_id="test",
+    )
+
+    first = await _torrent_attention(state)
+    second = await _torrent_attention(state)
+    assert call_count == 1, "second call within the TTL window must not re-read the snapshot"
+    assert first == second
+
+    state.torrent_attention_checked_at = time.time() - 999
+    await _torrent_attention(state)
+    assert call_count == 2
+
+
+async def test_torrent_attention_does_not_dump_full_library_without_snapshot(tmp_path):
+    from qbx.server import AppState, _torrent_attention
+
+    store = ConfigStore(tmp_path)
+    store.update({"configured": True})
+
+    class FakeQbt:
+        async def torrents(self, **kwargs):
+            raise AssertionError(f"attention must not call torrents/info ({kwargs})")
 
     state = AppState(
         store=store,
@@ -1150,16 +1312,7 @@ async def test_torrent_attention_is_cached_across_rapid_polls(tmp_path):
         logs=None,  # type: ignore[arg-type]
         boot_id="test",
     )
-
-    first = await _torrent_attention(state)
-    second = await _torrent_attention(state)
-    assert call_count == 1, "second call within the TTL window must not re-query qBittorrent"
-    assert first == second
-
-    # Force the cache to look stale and confirm it does re-query.
-    state.torrent_attention_checked_at = time.time() - 999
-    await _torrent_attention(state)
-    assert call_count == 2
+    assert await _torrent_attention(state) is None
 
 
 async def test_torrent_attention_surfaces_qbx_paused_failed_torrent(tmp_path):
@@ -1173,9 +1326,7 @@ async def test_torrent_attention_surfaces_qbx_paused_failed_torrent(tmp_path):
     store.update({"configured": True})
     now = time.time()
 
-    class FakeQbt:
-        async def torrents(self, **kwargs):
-            return [
+    rows = [
                 {
                     "hash": "deadbeef",
                     "name": "Failed Torrent",
@@ -1186,12 +1337,13 @@ async def test_torrent_attention_surfaces_qbx_paused_failed_torrent(tmp_path):
                 }
             ]
 
-    fake_interceptor = SimpleNamespace(
-        torrent_recovery_state=lambda h: {"retry_count": 2, "post_intercept_escalated": False},
+    fake_interceptor = _snapshot_interceptor(
+        rows,
+        lambda h: {"retry_count": 2, "post_intercept_escalated": False},
     )
     state = AppState(
         store=store,
-        qbt=FakeQbt(),
+        qbt=None,  # type: ignore[arg-type]
         debrid=None,  # type: ignore[arg-type]
         interceptor=fake_interceptor,  # type: ignore[arg-type]
         automation=None,  # type: ignore[arg-type]
@@ -1215,9 +1367,7 @@ async def test_torrent_attention_includes_last_error_reason(tmp_path):
     store.update({"configured": True})
     now = time.time()
 
-    class FakeQbt:
-        async def torrents(self, **kwargs):
-            return [
+    rows = [
                 {
                     "hash": "deadbeef",
                     "name": "Failed Torrent",
@@ -1228,15 +1378,16 @@ async def test_torrent_attention_includes_last_error_reason(tmp_path):
                 }
             ]
 
-    fake_interceptor = SimpleNamespace(
-        torrent_recovery_state=lambda h: {
+    fake_interceptor = _snapshot_interceptor(
+        rows,
+        lambda h: {
             "retry_count": 1,
             "last_error_reason": "provider timed out after 3600s",
         },
     )
     state = AppState(
         store=store,
-        qbt=FakeQbt(),
+        qbt=None,  # type: ignore[arg-type]
         debrid=None,  # type: ignore[arg-type]
         interceptor=fake_interceptor,  # type: ignore[arg-type]
         automation=None,  # type: ignore[arg-type]
@@ -1261,9 +1412,7 @@ async def test_torrent_attention_excludes_local_only_category_by_default(tmp_pat
     })
     now = time.time()
 
-    class FakeQbt:
-        async def torrents(self, **kwargs):
-            return [
+    rows = [
                 {
                     "hash": "deadbeef",
                     "name": "Failed Torrent",
@@ -1274,10 +1423,10 @@ async def test_torrent_attention_excludes_local_only_category_by_default(tmp_pat
                 }
             ]
 
-    fake_interceptor = SimpleNamespace(torrent_recovery_state=lambda h: {})
+    fake_interceptor = _snapshot_interceptor(rows)
     state = AppState(
         store=store,
-        qbt=FakeQbt(),
+        qbt=None,  # type: ignore[arg-type]
         debrid=None,  # type: ignore[arg-type]
         interceptor=fake_interceptor,  # type: ignore[arg-type]
         automation=None,  # type: ignore[arg-type]
@@ -1304,9 +1453,7 @@ async def test_torrent_attention_includes_local_only_category_when_opted_in(tmp_
     })
     now = time.time()
 
-    class FakeQbt:
-        async def torrents(self, **kwargs):
-            return [
+    rows = [
                 {
                     "hash": "deadbeef",
                     "name": "Failed Torrent",
@@ -1317,10 +1464,10 @@ async def test_torrent_attention_includes_local_only_category_when_opted_in(tmp_
                 }
             ]
 
-    fake_interceptor = SimpleNamespace(torrent_recovery_state=lambda h: {})
+    fake_interceptor = _snapshot_interceptor(rows)
     state = AppState(
         store=store,
-        qbt=FakeQbt(),
+        qbt=None,  # type: ignore[arg-type]
         debrid=None,  # type: ignore[arg-type]
         interceptor=fake_interceptor,  # type: ignore[arg-type]
         automation=None,  # type: ignore[arg-type]
@@ -1341,9 +1488,7 @@ async def test_torrent_attention_surfaces_matcher_terminal_skip(tmp_path):
     store.update({"configured": True, "matcher": {"placement_terminal_skip_threshold": 3}})
     now = time.time()
 
-    class FakeQbt:
-        async def torrents(self, **kwargs):
-            return [
+    rows = [
                 {
                     "hash": "deadbeef",
                     "name": "Unplaced Torrent",
@@ -1353,15 +1498,16 @@ async def test_torrent_attention_surfaces_matcher_terminal_skip(tmp_path):
                 }
             ]
 
-    fake_interceptor = SimpleNamespace(
-        torrent_recovery_state=lambda h: {
+    fake_interceptor = _snapshot_interceptor(
+        rows,
+        lambda h: {
             "placement_skip_streak": 3,
             "placement_skip_reason": "no matching root",
         },
     )
     state = AppState(
         store=store,
-        qbt=FakeQbt(),
+        qbt=None,  # type: ignore[arg-type]
         debrid=None,  # type: ignore[arg-type]
         interceptor=fake_interceptor,  # type: ignore[arg-type]
         automation=None,  # type: ignore[arg-type]
@@ -1383,9 +1529,7 @@ async def test_torrent_attention_ignores_matcher_skip_streak_below_threshold(tmp
     store.update({"configured": True, "matcher": {"placement_terminal_skip_threshold": 3}})
     now = time.time()
 
-    class FakeQbt:
-        async def torrents(self, **kwargs):
-            return [
+    rows = [
                 {
                     "hash": "deadbeef",
                     "name": "Unplaced Torrent",
@@ -1395,12 +1539,13 @@ async def test_torrent_attention_ignores_matcher_skip_streak_below_threshold(tmp
                 }
             ]
 
-    fake_interceptor = SimpleNamespace(
-        torrent_recovery_state=lambda h: {"placement_skip_streak": 1, "placement_skip_reason": "not ready"},
+    fake_interceptor = _snapshot_interceptor(
+        rows,
+        lambda h: {"placement_skip_streak": 1, "placement_skip_reason": "not ready"},
     )
     state = AppState(
         store=store,
-        qbt=FakeQbt(),
+        qbt=None,  # type: ignore[arg-type]
         debrid=None,  # type: ignore[arg-type]
         interceptor=fake_interceptor,  # type: ignore[arg-type]
         automation=None,  # type: ignore[arg-type]
@@ -1421,9 +1566,7 @@ async def test_torrent_attention_ignores_recently_paused_qbx_torrent(tmp_path):
     store.update({"configured": True})
     now = time.time()
 
-    class FakeQbt:
-        async def torrents(self, **kwargs):
-            return [
+    rows = [
                 {
                     "hash": "deadbeef",
                     "name": "Failed Torrent",
@@ -1433,10 +1576,10 @@ async def test_torrent_attention_ignores_recently_paused_qbx_torrent(tmp_path):
                 }
             ]
 
-    fake_interceptor = SimpleNamespace(torrent_recovery_state=lambda h: {})
+    fake_interceptor = _snapshot_interceptor(rows)
     state = AppState(
         store=store,
-        qbt=FakeQbt(),
+        qbt=None,  # type: ignore[arg-type]
         debrid=None,  # type: ignore[arg-type]
         interceptor=fake_interceptor,  # type: ignore[arg-type]
         automation=None,  # type: ignore[arg-type]

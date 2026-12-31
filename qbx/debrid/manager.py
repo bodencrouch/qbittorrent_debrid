@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 
 from ..config import AppConfig
-from .alldebrid import AllDebrid
+from .alldebrid import AllDebrid, AllDebridLegacy
 from .base import DebridError, DebridProvider, DebridStatus, TorrentState, WantedFile, matches_wanted
 from .premiumize import Premiumize
 from .realdebrid import RealDebrid
@@ -23,6 +23,7 @@ log = logging.getLogger("qbx.debrid")
 _REGISTRY = {
     "realdebrid": RealDebrid,
     "alldebrid": AllDebrid,
+    "alldebrid_legacy": AllDebridLegacy,
     "premiumize": Premiumize,
 }
 
@@ -51,7 +52,11 @@ class DebridManager:
             if cls is None:
                 log.warning("Unknown debrid provider: %s", pc.name)
                 continue
-            providers.append(cls(pc.api_key, config.anonymity))
+            builder = getattr(cls, "from_config", None)
+            if callable(builder):
+                providers.append(builder(pc, config.anonymity))
+            else:
+                providers.append(cls(pc.api_key, config.anonymity))
         return providers
 
     def reload(self, config: AppConfig) -> None:
@@ -62,6 +67,15 @@ class DebridManager:
     @property
     def enabled(self) -> bool:
         return bool(self._providers)
+
+    @staticmethod
+    def is_quota_backoff_response(url: str, resp: object) -> bool:
+        """Delegate provider quota-backoff detection across registered adapters."""
+        return any(
+            cls.is_quota_backoff_response(url, resp)
+            for cls in _REGISTRY.values()
+            if hasattr(cls, "is_quota_backoff_response")
+        )
 
     def provider(self, name: str) -> DebridProvider | None:
         return next((p for p in self._providers if p.name == name), None)
@@ -139,6 +153,43 @@ class DebridManager:
         if not self._providers:
             return []
         return list(await asyncio.gather(*(one(p) for p in self._providers)))
+
+    async def provider_status_rows(self, info_hash: str) -> list[dict]:
+        """Merge live per-provider presence with all configured providers by priority."""
+        lookups = await self.lookup_hash(info_hash)
+        by_name = {str(row.get("provider")): row for row in lookups}
+        providers: list[dict] = []
+        for pc in sorted(self._config.providers, key=lambda p: p.priority):
+            row = by_name.get(pc.name) or {}
+            if not pc.enabled or not pc.api_key:
+                providers.append({
+                    "provider": pc.name,
+                    "enabled": False,
+                    "present": False,
+                    "state": "disabled",
+                    "error": "",
+                    "progress": 0.0,
+                    "torrent_id": "",
+                    "filename": "",
+                    "files": 0,
+                    "priority": pc.priority,
+                    "has_key": bool(pc.api_key),
+                })
+                continue
+            providers.append({
+                "provider": pc.name,
+                "enabled": True,
+                "present": bool(row.get("present")),
+                "state": row.get("state") or "absent",
+                "error": row.get("error") or "",
+                "progress": float(row.get("progress") or 0),
+                "torrent_id": row.get("torrent_id") or "",
+                "filename": row.get("filename") or "",
+                "files": int(row.get("files") or 0),
+                "priority": pc.priority,
+                "has_key": True,
+            })
+        return providers
 
     async def resolve(
         self,
@@ -280,7 +331,7 @@ class DebridManager:
         *,
         lazy: bool = False,
     ) -> ReadyFileResult:
-        files = [f for f in status.files if f.link]
+        files = [f for f in status.files if f.direct_url or f.link]
         if wanted_files and files:
             # Providers without per-file caching (AllDebrid/Premiumize) fetch
             # everything; narrow the *returned* link set so only wanted files
@@ -296,11 +347,14 @@ class DebridManager:
                     len(files),
                 )
         ready: list[ReadyFile] = []
-        if lazy:
-            for f in files:
+        for f in files:
+            if f.direct_url:
+                # Direct URL already resolved (e.g. AllDebrid myfiles.debrid.it or
+                # cached /v4/user/history) — zero /v4/link/unlock calls needed.
+                ready.append(ReadyFile(name=f.name, size=f.size, url=f.direct_url, locked_link=""))
+            elif lazy:
                 ready.append(ReadyFile(name=f.name, size=f.size, url="", locked_link=f.link))
-        else:
-            for f in files:
+            else:
                 url = await provider.unrestrict(f.link)
                 ready.append(ReadyFile(name=f.name, size=f.size, url=url, locked_link=f.link))
 

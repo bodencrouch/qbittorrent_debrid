@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import asyncio
 import json
+import time
 
 import httpx
 import respx
@@ -114,3 +116,30 @@ async def test_automation_posts_webhook_feedback_for_scan(tmp_path):
     assert any(payload.get("imported") == 1 for payload in payloads)
     assert automation.stats["webhook_posts"] >= 1
     assert automation.stats["last_webhook_error"] == ""
+
+
+async def test_automation_stop_cancels_stuck_scan(tmp_path):
+    watch_dir = tmp_path / "watch"
+    watch_dir.mkdir()
+    (watch_dir / "movie.torrent").write_bytes(b"d8:announce13:example.invalide")
+
+    class StuckQbt:
+        async def add_torrent_file(self, *args, **kwargs):
+            await asyncio.Event().wait()
+
+    store = ConfigStore(tmp_path)
+    store.update({
+        "automation": {
+            "watch_folders": [{"path": str(watch_dir)}],
+            "watch_interval_seconds": 60,
+        },
+    })
+    automation = Automation(store, StuckQbt(), EventBus())
+    automation.start()
+    for _ in range(100):
+        if automation.stats["scans"] >= 1:
+            break
+        await asyncio.sleep(0.02)
+    started = time.monotonic()
+    await asyncio.wait_for(automation.stop(), timeout=2.0)
+    assert time.monotonic() - started < 1.5

@@ -53,10 +53,15 @@ Open **http://127.0.0.1:8484** — that is the Control Shell (torrent list, matc
 
 ## How it works (short)
 
-1. qbx polls qBittorrent for stalled (or nudged) torrents.
-2. It tries your debrid providers in priority order.
+1. qbx watches qBittorrent through its delta-sync feed and picks out stalled (or nudged) torrents.
+2. It waits until a wanted file has made no progress for a day, then asks your debrid providers in priority order — for that file, not the whole torrent.
 3. When links are ready, it injects them as webseeds and resumes the torrent.
-4. If qBittorrent has no metadata yet, qbx can fetch a matching `.torrent` from configured caches first.
+4. It re-checks those webseeds whenever the torrent restarts, and drops the dead ones.
+5. If qBittorrent has no metadata yet, qbx can fetch a matching `.torrent` from configured caches first.
+
+qbx does not seed. It sets share limits to ratio 0 with the Stop action and stops torrents it sees seeding. Turn that off with `interceptor.download_only = false`.
+
+When two torrents want the same file and one of them finished it, qbx hardlinks the finished copy into the other. It only links complete, hashed copies, and the receiving torrent stays stopped until a recheck confirms the file. There is a **Find file on disk…** action in the torrent menu for doing this by hand.
 
 Optional extras: size-based file matching, automatic content-hash placement, desktop notifications, and “check for updates” (check-only — it never replaces binaries for you).
 

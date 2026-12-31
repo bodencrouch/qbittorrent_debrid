@@ -18,6 +18,7 @@ interface TorrentContextMenuProps {
   onClose: () => void
   onActionDone?: () => void
   onNavigate?: (action: ContextMenuAction, torrent: TorrentInfo) => void
+  onLocateLinks?: (torrent: TorrentInfo) => void
 }
 
 type Item =
@@ -56,6 +57,7 @@ export function TorrentContextMenu({
   onClose,
   onActionDone,
   onNavigate,
+  onLocateLinks,
 }: TorrentContextMenuProps) {
   const ref = useRef<HTMLDivElement>(null)
   const [coords, setCoords] = useState<MenuPos>({ x: 0, y: 0 })
@@ -198,6 +200,19 @@ export function TorrentContextMenu({
       label: "Force reannounce",
       run: () => run(() => ControlApi.reannounce(torrent.hash), "Reannounce requested"),
     },
+    ...(onLocateLinks
+      ? [
+          {
+            kind: "item" as const,
+            id: "locateLinks",
+            label: "Find file on disk…",
+            run: () => {
+              onLocateLinks(torrent)
+              onClose()
+            },
+          },
+        ]
+      : []),
     {
       kind: "submenu",
       id: "queue",

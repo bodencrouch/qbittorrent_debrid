@@ -22,19 +22,51 @@ from ..debrid import DebridError, DebridManager, WantedFile
 from ..events import EventBus
 from ..qbt import QbtClient, QbtError
 from ..security import safe_filename
+from .auto_placement import AutoPlacementRunner
 from .cross_link import CrossLinkService
+from .duplicate_manager import DuplicateManager
 from .downloader import download_file
 from .file_stall import FileStallLedger
 from .hash_index import HashIndex
-from .ownership import OwnershipRegistry, TorrentRoot
-from .placement import (
-    TorrentFileNeed,
-    apply_placement_plan,
-    build_placement_plan,
-    torrent_eligible,
-)
-from .metadata import magnet_for as _magnet_for
+from .metadata import magnet_for as _magnet_for, torrent_needs_metadata
 from .cache_only import reject_reason
+from .policy import (
+    ACTIVE_DOWNLOAD_STATES,
+    TAG_SKIP,
+    _DEBRID_URL_MARKERS,
+    _FORCED_STATES,
+    _Organizer,
+    _SKIP_DEBRID_ENSURE_STATES,
+    _candidate_brief,
+    _clean_title,
+    _duplicate_groups,
+    _duplicate_keep_score,
+    _duplicate_key,
+    _has_queue_positions,
+    _has_tag,
+    _inactive_seconds,
+    _is_complete,
+    _is_debrid_url,
+    _is_force_start,
+    _needs_debrid_webseeds,
+    _policy_mode,
+    _priority_key,
+    _priority_tier,
+    _quality_rank,
+    _quality_token,
+    _quality_token_matches,
+    _queue_frontier,
+    _queue_frontier_rank,
+    _queue_position,
+    _result_proxy_files,
+    _safe_download_relpath,
+    _safe_template_path,
+    _similarity,
+)
+from .state_store import TorrentStateStore
+from .sync_snapshot import QbtSyncSnapshot
+from .webseed_ops import WebseedDeliveryCoordinator
+from .webseed_probe import WebseedProber
 from .webseed_proxy import WebseedProxyRegistry
 
 log = logging.getLogger("qbx.interceptor")
@@ -350,8 +382,18 @@ class Interceptor:
         self._qbt_failure_count: int = 0
         self._qbt_retry_after: float = 0
         self._event_batch_id: int = 0
-        self._state_path = self._store.dir / "interceptor-state.json"
-        self._torrent_state = self._load_state()
+        self._state_store = TorrentStateStore(
+            self._store.dir / "interceptor-state.json",
+            min_interval_seconds=_STATE_SAVE_MIN_INTERVAL,
+        )
+        self._state_path = self._state_store.path
+        self._torrent_state = self._state_store.data
+        self.snapshot = QbtSyncSnapshot(
+            lambda: self._sync_torrents,
+            last_sync_at_getter=lambda: self._stats.last_sync_at,
+            max_age_seconds_getter=self._snapshot_max_age_seconds,
+            emit=self._emit,
+        )
         self.webseed_proxy = WebseedProxyRegistry(self._store.dir / "webseed-map.json")
         self._bep19_base_url: str = ""
         self._file_stall = FileStallLedger(self._store.dir / "file-stall-ledger.json")
@@ -370,8 +412,43 @@ class Interceptor:
         self._last_stale_webseed_check_at: float = 0.0
         self._last_event_policy_at: float = 0.0
         self._last_crosslink_sweep_at: float = 0.0
+        self._last_webseed_repair_at: float = 0.0
+        self._last_metadata_prio_at: float = 0.0
         self._crosslink_completed_seen: set[str] = set()
-        self._webseed_url_cache: dict[str, tuple[float, list[str]]] = {}
+        self._webseed_prober = WebseedProber()
+        self._webseed_url_cache = self._webseed_prober.cache
+        self._webseed_ops = WebseedDeliveryCoordinator(
+            self._store,
+            self.webseed_proxy,
+            qbt_getter=lambda: self._qbt,
+            debrid_getter=lambda: self._debrid,
+            snapshot_getter=lambda: self.snapshot,
+            queueing_getter=lambda: self._queueing_enabled,
+            add_webseeds=self._add_webseeds,
+            remove_webseeds=self._remove_webseeds,
+            record_repaired_state=self._record_repaired_webseed_state,
+            repair_tags=frozenset({TAG_WEBSEED, TAG_DONE, TAG_ACTIVE}),
+        )
+        self._duplicates = DuplicateManager(
+            self._store,
+            self._stats,
+            qbt_getter=lambda: self._qbt,
+            snapshot_getter=lambda: self.snapshot,
+            queueing_getter=lambda: self._queueing_enabled,
+            emit=self._emit,
+            remember=self._remember,
+            sync_local_tags=self._sync_local_tags,
+            remember_all_threshold=self._REMEMBER_ALL_THRESHOLD,
+        )
+        self._auto_placement = AutoPlacementRunner(
+            self._store,
+            self._stats,
+            qbt_getter=lambda: self._qbt,
+            inflight_getter=lambda: self._inflight,
+            hash_index_factory=self._hash_index_db,
+            record_outcome=self._record_placement_outcome,
+            emit=self._emit,
+        )
         self._policy_pass_id: int = 0
         self._queue_lock = asyncio.Lock()
         self._queue_chain_task: asyncio.Task | None = None
@@ -396,17 +473,21 @@ class Interceptor:
 
     # -- lifecycle ---------------------------------------------------------
 
+    def _record_repaired_webseed_state(self, torrent_hash: str, proxy_url: str) -> None:
+        state = self._torrent_state.setdefault(torrent_hash, {})
+        state["webseed_urls"] = [proxy_url]
+        state["last_webseed_refresh_at"] = time.time()
+        self._mark_state_dirty()
+
     def set_bep19_base_url(self, url: str) -> None:
-        self._bep19_base_url = (url or "").strip().rstrip("/")
+        self._webseed_ops.set_base_url(url)
+        self._bep19_base_url = self._webseed_ops._base_url
 
     def bep19_base_url(self) -> str:
-        if self._bep19_base_url:
-            return self._bep19_base_url
-        srv = self._store.config.server
-        return f"http://{srv.host}:{srv.port}"
+        return self._webseed_ops.base_url()
 
     def _bep19_proxy_url(self, torrent_hash: str) -> str:
-        return f"{self.bep19_base_url().rstrip('/')}/bep19/{torrent_hash.lower()}/"
+        return self._webseed_ops.proxy_url(torrent_hash)
 
     async def _deliver_webseed_urls(
         self,
@@ -415,203 +496,23 @@ class Interceptor:
         *,
         torrent_name: str = "",
     ) -> list[str]:
-        files = _result_proxy_files(result)
-        if not files:
-            return []
-        has_lazy = any(not f["url"] and f["locked_link"] for f in files)
-        if self._store.config.interceptor.webseed_proxy_enabled and (
-            len(files) > 1 or any("?" in f["url"] for f in files) or has_lazy
-        ):
-            self.webseed_proxy.register(
-                torrent_hash,
-                files,
-                provider=str(getattr(result, "provider", "") or ""),
-                torrent_name=torrent_name,
-            )
-            return [self._bep19_proxy_url(torrent_hash)]
-        return list(dict.fromkeys(f["url"] for f in files if f["url"]))
-
-    async def unlock_bep19_file(self, info_hash: str, entry: dict) -> str | None:
-        """Unlock exactly one file on-demand when libtorrent requests it via BEP 19."""
-        h = (info_hash or "").strip().lower()
-        locked_link = str((entry or {}).get("locked_link") or "").strip()
-        if not h or not locked_link:
-            return None
-        mapped = self.webseed_proxy.get(h) or {}
-        provider_name = str(mapped.get("provider") or "").strip().lower()
-        provider = self._debrid.provider(provider_name) if provider_name else None
-        if provider is None:
-            return None
-        new_url = await provider.unrestrict(locked_link)
-        if not new_url:
-            return None
-        self.webseed_proxy.update_file_url(h, str(entry.get("name") or ""), new_url)
-        return new_url
-
-    async def _call_debrid_lazy(self, fn, *args, **kwargs):
-        try:
-            sig = inspect.signature(fn)
-            supports_lazy = "lazy" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-        except (TypeError, ValueError):
-            supports_lazy = False
-        if supports_lazy and self._store.config.interceptor.webseed_proxy_enabled:
-            kwargs["lazy"] = True
-        return await fn(*args, **kwargs)
-
-    async def refresh_bep19_hash(self, info_hash: str) -> bool:
-        """Refresh upstream file mappings for a BEP 19 proxied torrent hash (lazy)."""
-        h = (info_hash or "").strip().lower()
-        if not h:
-            return False
-        torrent = self._sync_torrents.get(h)
-        if torrent is None:
-            for key, row in self._sync_torrents.items():
-                if key.lower() == h:
-                    torrent = row
-                    break
-        torrent = torrent or {}
-        torrent_name = str(torrent.get("name") or "")
-        result = None
-        refresh_existing = getattr(self._debrid, "refresh_existing", None)
-        if callable(refresh_existing):
-            try:
-                result = await self._call_debrid_lazy(refresh_existing, h)
-            except Exception:
-                log.debug("refresh_bep19_hash refresh_existing failed for %s", h, exc_info=True)
-        if result is None and torrent:
-            refresh = getattr(self._debrid, "refresh", None)
-            magnet = _magnet_for(torrent)
-            if callable(refresh) and magnet:
-                cfg = self._store.config.interceptor
-                try:
-                    result = await self._call_debrid_lazy(
-                        refresh,
-                        magnet,
-                        h,
-                        max_wait_seconds=min(int(cfg.max_wait_minutes) * 60, 60),
-                        poll_seconds=cfg.poll_seconds,
-                    )
-                except Exception:
-                    log.debug("refresh_bep19_hash refresh failed for %s", h, exc_info=True)
-        files = _result_proxy_files(result)
-        if not files:
-            return False
-        self.webseed_proxy.register(
-            h,
-            files,
-            provider=str(getattr(result, "provider", "") or ""),
+        return await self._webseed_ops.deliver_urls(
+            torrent_hash,
+            result,
             torrent_name=torrent_name,
         )
-        return True
+
+    async def unlock_bep19_file(self, info_hash: str, entry: dict) -> str | None:
+        return await self._webseed_ops.unlock_file(info_hash, entry)
+
+    async def _call_debrid_lazy(self, fn, *args, **kwargs):
+        return await self._webseed_ops.call_debrid_lazy(fn, *args, **kwargs)
+
+    async def refresh_bep19_hash(self, info_hash: str) -> bool:
+        return await self._webseed_ops.refresh_hash(info_hash)
 
     async def repair_raw_multifile_webseeds(self, torrents: list[dict]) -> dict:
-        """Replace broken raw multi-file / query-string debrid webseeds with lazy BEP 19 proxy URLs.
-
-        Processes torrents in qBittorrent priority/queue order so active/high-priority
-        torrents are repaired first. Uses ``lazy=True`` so ZERO upfront ``link/unlock``
-        quota is burned. Removes broken raw debrid URLs even when the provider no longer
-        has the torrent, immediately stopping 404 log spam.
-        """
-        checked = 0
-        repaired = 0
-        cleaned = 0
-        skipped = 0
-        failed = 0
-        details: list[dict] = []
-        refresh_existing = getattr(self._debrid, "refresh_existing", None)
-
-        ordered = sorted(
-            [t for t in (torrents or []) if t.get("hash")],
-            key=lambda t: _priority_key(t, self._queueing_enabled),
-        )
-
-        for t in ordered:
-            h = str(t.get("hash") or "").strip()
-            if not h:
-                continue
-            name = str(t.get("name") or h)
-            tags = {s.strip() for s in (t.get("tags") or "").split(",") if s.strip()}
-            size = int(t.get("size") or t.get("total_size") or 0)
-            if not (tags & {TAG_WEBSEED, TAG_DONE, TAG_ACTIVE}) and size <= 0:
-                skipped += 1
-                continue
-            checked += 1
-            try:
-                rows = await self._qbt.webseeds(h)
-            except Exception as exc:
-                failed += 1
-                details.append({"hash": h, "name": name, "status": "failed", "reason": f"webseeds_error: {exc}"})
-                continue
-            urls = [
-                str(r.get("url") or "").strip()
-                for r in (rows or [])
-                if isinstance(r, dict) and str(r.get("url") or "").strip()
-            ]
-            raw_debrid = [u for u in urls if _is_debrid_url(u) and "/bep19/" not in u.lower()]
-            needs_mapping = len(raw_debrid) > 1 or any("?" in u for u in raw_debrid)
-            if not needs_mapping:
-                skipped += 1
-                continue
-            files: list[dict] = []
-            provider_name = ""
-            if callable(refresh_existing):
-                try:
-                    result = await self._call_debrid_lazy(refresh_existing, h)
-                except Exception as exc:
-                    result = None
-                    log.debug("repair refresh_existing failed for %s: %s", h, exc)
-                if result is not None:
-                    provider_name = str(getattr(result, "provider", "") or "")
-                    files = _result_proxy_files(result)
-            if not files:
-                # Remove broken raw debrid URLs so qBittorrent stops spamming 404s.
-                try:
-                    await self._remove_webseeds(h, raw_debrid)
-                    cleaned += 1
-                    details.append({"hash": h, "name": name, "status": "cleaned_broken", "removed": len(raw_debrid)})
-                except Exception as exc:
-                    failed += 1
-                    details.append({"hash": h, "name": name, "status": "failed", "reason": f"provider_missing_remove_failed: {exc}"})
-                continue
-            self.webseed_proxy.register(
-                h,
-                files,
-                provider=provider_name,
-                torrent_name=name,
-            )
-            proxy_url = self._bep19_proxy_url(h)
-            try:
-                await self._remove_webseeds(h, raw_debrid)
-                await self._add_webseeds(h, [proxy_url])
-            except Exception as exc:
-                failed += 1
-                details.append({"hash": h, "name": name, "status": "failed", "reason": f"qbt_update_error: {exc}"})
-                continue
-            state = self._torrent_state.setdefault(h, {})
-            state["webseed_urls"] = [proxy_url]
-            state["last_webseed_refresh_at"] = time.time()
-            self._mark_state_dirty()
-            repaired += 1
-            details.append(
-                {
-                    "hash": h,
-                    "name": name,
-                    "status": "repaired",
-                    "removed": len(raw_debrid),
-                    "proxy_url": proxy_url,
-                    "files": len(files),
-                }
-            )
-        return {
-            "checked": checked,
-            "repaired": repaired,
-            "cleaned": cleaned,
-            "skipped": skipped,
-            "failed": failed,
-            "details": details,
-        }
+        return await self._webseed_ops.repair_raw_multifile(torrents)
 
     def rebind(self, qbt: QbtClient, debrid: DebridManager) -> None:
         """Swap in fresh qbt/debrid instances after a config change."""
@@ -1782,107 +1683,27 @@ class Interceptor:
         return wanted
 
     async def _webseed_urls(self, torrent_hash: str) -> set[str]:
-        """Current webseed URLs for a torrent, cached for webseed_cache_seconds.
-
-        The staleness sweep and recovery paths re-read the same URLs every
-        pass; without a TTL cache that is one torrents/webseeds GET per
-        torrent per pass. The cache is invalidated whenever qbx itself adds
-        or removes webseeds for the hash. ``webseed_cache_seconds = 0``
-        disables it entirely — reads and writes — so the dict cannot grow
-        one entry per torrent in the configuration that turned it off.
-        """
         ttl = max(0, int(self._store.config.interceptor.webseed_cache_seconds))
-        now = time.time()
-        cached = self._webseed_url_cache.get(torrent_hash)
-        if cached is not None and ttl and now - cached[0] < ttl:
-            return set(cached[1])
-        urls = {
-            str(item.get("url") or "")
-            for item in await self._qbt.webseeds(torrent_hash)
-            if item.get("url")
-        }
-        if ttl:
-            self._webseed_url_cache[torrent_hash] = (now, sorted(urls))
-        return urls
+        return await self._webseed_prober.get_urls(self._qbt, torrent_hash, ttl_seconds=ttl)
 
     async def _add_webseeds(self, torrent_hash: str, urls: list[str]) -> None:
-        self._webseed_url_cache.pop(torrent_hash, None)
+        self._webseed_prober.invalidate(torrent_hash)
         await self._qbt.add_webseeds(torrent_hash, urls)
 
     async def _remove_webseeds(self, torrent_hash: str, urls: list[str]) -> None:
-        self._webseed_url_cache.pop(torrent_hash, None)
+        self._webseed_prober.invalidate(torrent_hash)
         await self._qbt.remove_webseeds(torrent_hash, urls)
 
     async def probe_webseed_urls(self, urls: list[str]) -> list[dict]:
-        """HEAD/GET-range each URL and return live status (never guesses)."""
-        unique = list(dict.fromkeys(u for u in urls if u))
-        if not unique:
-            return []
-        kwargs = httpx_kwargs(self._store.config.anonymity)
-        kwargs["timeout"] = 10.0
-        kwargs["follow_redirects"] = True
-        limiter = asyncio.Semaphore(_WEBSEED_HEALTHCHECK_CONCURRENCY)
-        results: list[dict] = []
-        async with httpx.AsyncClient(**kwargs) as client:
-
-            async def _one(url: str) -> dict:
-                started = time.time()
-                async with limiter:
-                    status, error, method = await self._probe_webseed_status(client, url)
-                latency = int((time.time() - started) * 1000)
-                ok = status is not None and 200 <= status < 400
-                dead = status in _WEBSEED_DEAD_STATUS
-                return {
-                    "url": url,
-                    "ok": ok,
-                    "dead": dead,
-                    "status_code": status,
-                    "latency_ms": latency,
-                    "method": method,
-                    "error": error or "",
-                }
-
-            results = await asyncio.gather(*(_one(u) for u in unique))
-        return list(results)
+        return await self._webseed_prober.probe_urls(urls, self._store.config.anonymity)
 
     async def _probe_webseed_status(
         self, client: httpx.AsyncClient, url: str
     ) -> tuple[int | None, str, str]:
-        """Return (status_code, error, method). DNS/timeout is not a dead URL."""
-        try:
-            resp = await client.head(url)
-            if resp.status_code in _WEBSEED_DEAD_STATUS:
-                return resp.status_code, "", "HEAD"
-            if 200 <= resp.status_code < 400:
-                return resp.status_code, "", "HEAD"
-            if resp.status_code not in (405, 501):
-                return resp.status_code, "", "HEAD"
-        except httpx.RequestError as exc:
-            head_err = str(exc)
-        else:
-            head_err = ""
-        try:
-            stream = getattr(client, "stream", None)
-            if stream is not None:
-                async with client.stream(
-                    "GET", url, headers={"Range": "bytes=0-0"}
-                ) as resp:
-                    status = resp.status_code
-                    aiter = getattr(resp, "aiter_bytes", None)
-                    if aiter is not None:
-                        async for _chunk in resp.aiter_bytes(64):
-                            break
-                    return status, "", "GET"
-            resp = await client.get(url, headers={"Range": "bytes=0-0"})
-            return resp.status_code, "", "GET"
-        except (httpx.RequestError, AttributeError) as exc:
-            return None, head_err or str(exc), "GET"
+        return await self._webseed_prober.probe_status(client, url)
 
     async def _find_dead_webseeds(self, urls: set[str]) -> set[str]:
-        if not urls:
-            return set()
-        probed = await self.probe_webseed_urls(sorted(urls))
-        return {row["url"] for row in probed if row.get("dead")}
+        return await self._webseed_prober.find_dead(urls, self._store.config.anonymity)
 
     async def _scan_once(self) -> None:
         """Health/manual-style policy pass over the current torrent list."""
@@ -2421,6 +2242,7 @@ class Interceptor:
             current.setdefault("hash", h)
             self._sync_torrents[h] = current
         await self._recover_missing_files(torrents)
+        await self._prioritize_missing_metadata_queue(torrents, now)
         await self._sample_file_stalls(torrents, now)
         await self._enforce_download_only_stops(torrents, now, event_batch_id=event_batch_id)
         await self._check_stale_webseeds(torrents)
@@ -2434,6 +2256,16 @@ class Interceptor:
         ):
             self._last_crosslink_sweep_at = now
             await self.cross_link.sweep(torrents)
+        if (
+            completion_source != "event"
+            and self._store.config.interceptor.webseed_proxy_enabled
+            and now - self._last_webseed_repair_at >= 1800
+        ):
+            self._last_webseed_repair_at = now
+            try:
+                await self.repair_raw_multifile_webseeds(torrents)
+            except Exception:
+                log.debug("periodic raw webseed repair failed", exc_info=True)
         if not self._duplicates_suppress_debrid():
             await self._clear_stale_duplicate_suppression(torrents, event_batch_id=event_batch_id)
 
@@ -2940,44 +2772,13 @@ class Interceptor:
         return float(max(60, max(1, int(cfg.sync_poll_seconds)) * 5))
 
     def _snapshot_ready(self) -> bool:
-        """True when sync/maindata fed the snapshot recently enough to trust.
-
-        ``_process_torrents`` warms ``_sync_torrents`` from its own inputs
-        (to keep local tag mirrors working), so a populated dict alone does
-        not prove maindata ever delivered. The recency bound matters just as
-        much: a maindata loop that dies mid-session leaves a frozen snapshot
-        whose ghost entries would pin the queue frontier forever. Every
-        consumer gates on this one predicate and falls back to the API path
-        when it is False.
-        """
-        if not self._sync_torrents or self._stats.last_sync_at <= 0:
-            return False
-        age = time.time() - self._stats.last_sync_at
-        max_age = self._snapshot_max_age_seconds()
-        if age > max_age:
-            if not self._snapshot_stale_at:
-                self._snapshot_stale_at = time.time()
-                self._emit(
-                    "sync.snapshot.stale",
-                    f"Sync snapshot is {int(age)}s old (max {int(max_age)}s); "
-                    "falling back to torrents/info",
-                    age_seconds=int(age),
-                    max_age_seconds=int(max_age),
-                )
-            return False
-        if self._snapshot_stale_at:
-            self._snapshot_stale_at = 0.0
-            self._emit(
-                "sync.snapshot.fresh",
-                "Sync snapshot is current again; serving scans from the snapshot",
-            )
-        return True
+        """Delegate to the shared ``QbtSyncSnapshot`` module."""
+        ready = self.snapshot.ready()
+        self._snapshot_stale_at = self.snapshot.stale_at
+        return ready
 
     def _snapshot_torrents(self, category: str | None = None) -> list[dict]:
-        torrents = list(self._sync_torrents.values())
-        if category is not None:
-            torrents = [t for t in torrents if t.get("category") == category]
-        return torrents
+        return self.snapshot.torrents(category)
 
     async def _process_event_updates(
         self,
@@ -3457,13 +3258,81 @@ class Interceptor:
         return False, None, f"stalled {int(age // 60)}m of {threshold // 60}m"
 
     def _fcfs_key(self, t: dict, now: float) -> tuple:
-        """S6 FCFS offload ordering: earliest first-stalled timestamp wins;
-        ties fall back to the existing queue-order key."""
+        """S6 FCFS offload ordering: force_start -> missing metadata -> normal,
+        then earliest first-stalled timestamp, then queue-order key."""
         _, first_stalled, _ = self._offload_stall_state(t, now)
         return (
+            _priority_tier(t),
             first_stalled if first_stalled is not None else float("inf"),
             _priority_key(t, self._queueing_enabled),
         )
+
+    async def _prioritize_missing_metadata_queue(
+        self,
+        torrents: list[dict],
+        now: float,
+        *,
+        force: bool = False,
+    ) -> int:
+        """Keep missing-metadata torrents queued ahead of normal torrents.
+
+        Force-start torrents are never touched and remain strictly highest priority.
+        """
+        cfg = self._store.config.interceptor
+        if not cfg.prioritize_missing_metadata:
+            return 0
+        if self._queueing_enabled is not True:
+            return 0
+        if not hasattr(self._qbt, "top_priority"):
+            return 0
+        if not force and now - self._last_metadata_prio_at < 60.0:
+            return 0
+
+        stopped_or_errored = frozenset(
+            {"stoppedDL", "pausedDL", "stoppedUP", "pausedUP", "error", "missingFiles"}
+        )
+        queued: list[tuple[int, dict]] = []
+        for t in torrents:
+            h = str(t.get("hash") or "").strip()
+            if not h:
+                continue
+            if _is_complete(t) or _is_force_start(t):
+                continue
+            if str(t.get("state") or "") in stopped_or_errored:
+                continue
+            pos = _queue_position(t)
+            if pos is None or pos <= 0:
+                continue
+            queued.append((pos, t))
+
+        with_meta = [pos for pos, t in queued if not torrent_needs_metadata(t)]
+        no_meta = [(pos, t) for pos, t in queued if torrent_needs_metadata(t)]
+        if not with_meta or not no_meta:
+            self._last_metadata_prio_at = now
+            return 0
+
+        min_with_meta_pos = min(with_meta)
+        behind = sorted(
+            [(pos, t) for pos, t in no_meta if pos > min_with_meta_pos],
+            key=lambda item: item[0],
+        )
+        if not behind:
+            self._last_metadata_prio_at = now
+            return 0
+
+        hashes = [str(t["hash"]) for _, t in behind]
+        chunk_size = 500
+        chunks = [hashes[i : i + chunk_size] for i in range(0, len(hashes), chunk_size)]
+        for chunk in reversed(chunks):
+            await self._qbt.top_priority(chunk)
+
+        self._last_metadata_prio_at = now
+        log.info(
+            "Promoted %d missing-metadata torrent(s) above queued torrents with metadata (frontier q#%d)",
+            len(hashes),
+            min_with_meta_pos,
+        )
+        return len(hashes)
 
     def _looks_stalled(self, t: dict) -> bool:
         cfg = self._store.config.interceptor
@@ -3487,67 +3356,32 @@ class Interceptor:
         return _inactive_seconds(t, now)
 
     def _load_state(self) -> dict[str, dict]:
-        try:
-            if self._state_path.exists():
-                data = json.loads(self._state_path.read_text())
-                if isinstance(data, dict):
-                    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
-        except Exception as exc:
-            log.warning("Ignoring unreadable interceptor state: %s", exc)
-        return {}
+        return self._state_store.load()
 
     def _mark_state_dirty(self) -> None:
-        """Flag torrent-state as needing a flush without touching disk now.
-
-        Callers used to write the whole state file synchronously on every
-        call; on large libraries that blocked the event loop repeatedly.
-        The actual write happens later via ``_flush_state``, off-thread.
-        """
         self._state_dirty = True
+        self._state_store.mark_dirty()
 
     async def _flush_state(self, *, force: bool = False) -> None:
         if self._file_stall.dirty:
             await asyncio.to_thread(self._file_stall.save_if_dirty)
-        if not self._state_dirty:
-            return
-        now = time.time()
-        if not force and now - self._state_last_saved_at < _STATE_SAVE_MIN_INTERVAL:
-            return
-        async with self._state_save_lock:
-            if not self._state_dirty:
-                return
-            self._state_dirty = False
-            self._state_last_saved_at = now
-            snapshot = dict(self._torrent_state)
-            await asyncio.to_thread(self._write_state_file, snapshot)
+        self._state_store.data = self._torrent_state
+        await self._state_store.flush(force=force)
+        self._state_dirty = self._state_store.dirty
+        self._state_last_saved_at = self._state_store.last_saved_at
 
     def _write_state_file(self, snapshot: dict) -> None:
-        try:
-            tmp = self._state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(snapshot, sort_keys=True))
-            tmp.replace(self._state_path)
-        except Exception as exc:  # pragma: no cover - state is helpful, not critical
-            log.debug("failed to persist interceptor state: %s", exc)
+        self._state_store.write_snapshot(snapshot)
 
     def _should_manage_duplicates(self, now: float, force: bool) -> bool:
-        if force:
-            self._last_duplicate_at = now
-            self._stats.last_duplicate_at = now
-            self._stats.duplicate_scan_count += 1
-            return True
-        interval = max(0, self._store.config.duplicates.interval_minutes) * 60
-        if interval <= 0 or self._last_duplicate_at <= 0 or now - self._last_duplicate_at >= interval:
-            self._last_duplicate_at = now
-            self._stats.last_duplicate_at = now
-            self._stats.duplicate_scan_count += 1
-            return True
-        return False
+        self._duplicates.last_run_at = self._last_duplicate_at
+        run = self._duplicates.should_run(now, force)
+        self._last_duplicate_at = self._duplicates.last_run_at
+        return run
 
     def _duplicate_wait_minutes(self, now: float) -> int:
-        interval = max(0, self._store.config.duplicates.interval_minutes) * 60
-        if interval <= 0 or self._last_duplicate_at <= 0:
-            return 0
-        return max(0, int((interval - (now - self._last_duplicate_at)) // 60))
+        self._duplicates.last_run_at = self._last_duplicate_at
+        return self._duplicates.wait_minutes(now)
 
     def _hash_index_db(self) -> HashIndex:
         if self._hash_index is None:
@@ -3555,15 +3389,8 @@ class Interceptor:
         return self._hash_index
 
     def _should_run_placement(self, now: float, force: bool) -> bool:
-        mcfg = self._store.config.matcher
-        if not mcfg.enabled or not mcfg.auto_placement:
-            return False
-        if force:
-            return True
-        interval = max(0, mcfg.interval_minutes) * 60
-        if interval <= 0 or self._last_placement_at <= 0 or now - self._last_placement_at >= interval:
-            return True
-        return False
+        self._auto_placement.last_run_at = self._last_placement_at
+        return self._auto_placement.should_run(now, force)
 
     def _schedule_auto_placement(
         self,
@@ -3574,22 +3401,15 @@ class Interceptor:
         reason: str,
         limit_hashes: set[str] | None = None,
     ) -> None:
-        """Kick off a non-blocking placement pass (skips if one is already running)."""
-        now = time.time()
-        if not self._should_run_placement(now, force):
-            return
-        if self._placement_task and not self._placement_task.done():
-            return
-        snapshot = list(torrents)
-        self._placement_task = asyncio.create_task(
-            self._run_auto_placement(
-                snapshot,
-                event_batch_id=event_batch_id,
-                reason=reason,
-                limit_hashes=limit_hashes,
-            ),
-            name="qbx-auto-placement",
+        self._auto_placement.last_run_at = self._last_placement_at
+        self._auto_placement.schedule(
+            torrents,
+            force=force,
+            event_batch_id=event_batch_id,
+            reason=reason,
+            limit_hashes=limit_hashes,
         )
+        self._placement_task = self._auto_placement.task
 
     async def _run_auto_placement(
         self,
@@ -3599,34 +3419,13 @@ class Interceptor:
         reason: str = "interval",
         limit_hashes: set[str] | None = None,
     ) -> None:
-        mcfg = self._store.config.matcher
-        if not mcfg.enabled or not mcfg.auto_placement:
-            return
-        now = time.time()
-        self._last_placement_at = now
-        self._stats.last_placement_at = now
-        self._stats.placement_scan_count += 1
-        self._emit(
-            "placement.pass.start",
-            f"Auto placement pass ({reason})",
+        await self._auto_placement.run(
+            torrents,
             event_batch_id=event_batch_id,
             reason=reason,
-            torrents=len(torrents),
+            limit_hashes=limit_hashes,
         )
-        try:
-            await self._auto_placement_pass(
-                torrents,
-                event_batch_id=event_batch_id,
-                limit_hashes=limit_hashes,
-            )
-        except Exception as exc:
-            log.exception("auto placement pass failed")
-            self._emit(
-                "placement.pass.failed",
-                f"Auto placement failed: {exc}",
-                event_batch_id=event_batch_id,
-                error=str(exc),
-            )
+        self._last_placement_at = self._auto_placement.last_run_at
 
     async def _auto_placement_pass(
         self,
@@ -3635,231 +3434,18 @@ class Interceptor:
         event_batch_id: int | None,
         limit_hashes: set[str] | None,
     ) -> None:
-        mcfg = self._store.config.matcher
-        hash_index = self._hash_index_db()
-        roots = await self._placement_search_roots(torrents)
-        if not roots:
-            self._emit(
-                "placement.pass.skipped",
-                "No search roots configured for auto placement",
-                event_batch_id=event_batch_id,
-            )
-            return
-
-        ownership = OwnershipRegistry(
-            [
-                TorrentRoot(
-                    hash=str(t.get("hash") or ""),
-                    save_path=str(t.get("save_path") or ""),
-                    content_path=str(t.get("content_path") or ""),
-                )
-                for t in torrents
-                if t.get("hash")
-            ]
-        )
-
-        budget_torrents = max(1, int(mcfg.max_torrents_per_pass))
-        budget_hash = max(0, int(mcfg.max_hash_bytes_per_pass))
-        budget_recheck = max(0, int(mcfg.max_rechecks_per_pass))
-        moves = hardlinks = skips = rechecks = 0
-        considered = 0
-        warmed: set[str] = set()
-
-        pool = torrents
-        if limit_hashes:
-            pool = [t for t in torrents if str(t.get("hash") or "") in limit_hashes]
-
-        for torrent in pool:
-            if considered >= budget_torrents:
-                break
-            h = str(torrent.get("hash") or "")
-            if not h:
-                continue
-            inflight = h in self._inflight
-            ok, skip_reason = torrent_eligible(torrent, inflight=inflight)
-            if not ok:
-                continue
-            considered += 1
-            try:
-                files_raw = await self._qbt.files(h)
-            except Exception as exc:
-                self._emit(
-                    "placement.skip",
-                    f"files API failed for {h}: {exc}",
-                    event_batch_id=event_batch_id,
-                    hash=h,
-                    reason="files_api",
-                )
-                skips += 1
-                self._record_placement_outcome(h, placed=False, skip_reason=f"files_api: {exc}")
-                continue
-            if not files_raw:
-                # On-add may fire before metadata is ready — defer silently.
-                continue
-            ownership.set_files(h, [str(f.get("name") or "") for f in files_raw])
-            warmed.add(h.lower())
-            needs = [
-                TorrentFileNeed(
-                    index=int(f.get("index", i)),
-                    name=str(f.get("name") or ""),
-                    size=int(f.get("size") or 0),
-                )
-                for i, f in enumerate(files_raw)
-                if f.get("name") and int(f.get("size") or 0) > 0
-            ]
-            save_path = torrent.get("save_path") or ""
-            if not save_path:
-                skips += 1
-                continue
-
-            plan = await asyncio.to_thread(
-                build_placement_plan,
-                torrent_hash=h,
-                save_path=save_path,
-                files=needs,
-                search_roots=roots,
-                hash_index=hash_index,
-                ownership=ownership,
-                require_same_extension=mcfg.require_same_extension,
-                max_hash_bytes=budget_hash,
-            )
-            # Lazy-load file lists for torrents whose roots cover candidates.
-            for action in plan.actions:
-                if action.source is None:
-                    continue
-                for oh in ownership.prefix_may_own(action.source):
-                    if oh.lower() == h.lower() or oh.lower() in warmed:
-                        continue
-                    try:
-                        other_files = await self._qbt.files(oh)
-                        ownership.set_files(oh, [str(f.get("name") or "") for f in other_files])
-                        warmed.add(oh.lower())
-                    except Exception:
-                        # Unknown ownership → leave as orphan/skip on rebuild.
-                        warmed.add(oh.lower())
-            if any(a.kind == "move" for a in plan.actions):
-                plan = await asyncio.to_thread(
-                    build_placement_plan,
-                    torrent_hash=h,
-                    save_path=save_path,
-                    files=needs,
-                    search_roots=roots,
-                    hash_index=hash_index,
-                    ownership=ownership,
-                    require_same_extension=mcfg.require_same_extension,
-                    max_hash_bytes=budget_hash,
-                )
-
-            results = await asyncio.to_thread(apply_placement_plan, plan)
-            placed = False
-            torrent_skip_reason = ""
-            for action in results:
-                if action.kind == "move":
-                    moves += 1
-                    placed = True
-                    self._emit(
-                        "placement.move",
-                        f"Moved {action.source} → {action.expected}",
-                        event_batch_id=event_batch_id,
-                        hash=h,
-                        source=str(action.source),
-                        dest=str(action.expected),
-                    )
-                elif action.kind == "hardlink":
-                    hardlinks += 1
-                    placed = True
-                    self._emit(
-                        "placement.hardlink",
-                        f"Hardlinked {action.source} → {action.expected}",
-                        event_batch_id=event_batch_id,
-                        hash=h,
-                        source=str(action.source),
-                        dest=str(action.expected),
-                    )
-                elif action.kind == "skip":
-                    skips += 1
-                    torrent_skip_reason = str(action.reason)
-                    self._emit(
-                        "placement.skip",
-                        f"Skipped {action.torrent_file}: {action.reason}",
-                        event_batch_id=event_batch_id,
-                        hash=h,
-                        reason=action.reason,
-                        file=action.torrent_file,
-                    )
-            self._record_placement_outcome(h, placed=placed, skip_reason=torrent_skip_reason)
-            if placed and mcfg.recheck and rechecks < budget_recheck:
-                try:
-                    await self._qbt.recheck(h)
-                    rechecks += 1
-                    self._emit(
-                        "placement.recheck",
-                        f"Recheck queued after placement for {h}",
-                        event_batch_id=event_batch_id,
-                        hash=h,
-                    )
-                except Exception as exc:
-                    self._emit(
-                        "placement.skip",
-                        f"Recheck failed for {h}: {exc}",
-                        event_batch_id=event_batch_id,
-                        hash=h,
-                        reason="recheck_failed",
-                    )
-
-        self._stats.placement_moves += moves
-        self._stats.placement_hardlinks += hardlinks
-        self._stats.placement_skips += skips
-        self._emit(
-            "placement.pass.done",
-            f"Placement pass: {moves} move(s), {hardlinks} hardlink(s), {skips} skip(s)",
+        await self._auto_placement.run_pass(
+            torrents,
             event_batch_id=event_batch_id,
-            moves=moves,
-            hardlinks=hardlinks,
-            skips=skips,
-            rechecks=rechecks,
-            considered=considered,
+            limit_hashes=limit_hashes,
         )
 
     async def _placement_search_roots(self, torrents: list[dict]) -> list[Path]:
-        # torrents can number in the thousands, but they typically share a
-        # handful of distinct save paths (one per category). Dedupe on the
-        # raw string *before* paying for Path.resolve() — a real filesystem
-        # syscall — instead of resolving every torrent's path unconditionally.
-        # The resolve loop itself still runs off-thread since it's still a
-        # blocking syscall per unique path.
-        raw_paths: list[tuple[str, bool]] = []  # (raw, is_content_path)
-        seen_raw: set[str] = set()
-        for raw in self._store.config.matcher.folders:
-            raw = (raw or "").strip()
-            if raw and raw not in seen_raw:
-                seen_raw.add(raw)
-                raw_paths.append((raw, False))
-        for t in torrents:
-            for key_name in ("save_path", "content_path"):
-                raw = (t.get(key_name) or "").strip()
-                if raw and raw not in seen_raw:
-                    seen_raw.add(raw)
-                    raw_paths.append((raw, key_name == "content_path"))
-        return await asyncio.to_thread(self._resolve_placement_roots, raw_paths)
+        return await self._auto_placement.search_roots(torrents)
 
     @staticmethod
     def _resolve_placement_roots(raw_paths: list[tuple[str, bool]]) -> list[Path]:
-        roots: list[Path] = []
-        seen: set[str] = set()
-        for raw, is_content_path in raw_paths:
-            try:
-                p = Path(raw).expanduser().resolve()
-            except OSError:
-                continue
-            # Prefer parent of content_path (often the file itself).
-            if is_content_path and p.is_file():
-                p = p.parent
-            key = str(p)
-            if key not in seen:
-                seen.add(key)
-                roots.append(p)
-        return roots
+        return AutoPlacementRunner.resolve_roots(raw_paths)
 
     def _maybe_placement_after_debrid(
         self,
@@ -3867,17 +3453,8 @@ class Interceptor:
         *,
         event_batch_id: int | None = None,
     ) -> None:
-        mcfg = self._store.config.matcher
-        if not (mcfg.enabled and mcfg.auto_placement and mcfg.run_after_debrid):
-            return
-        h = str(torrent.get("hash") or "")
-        self._schedule_auto_placement(
-            [torrent],
-            force=True,
-            event_batch_id=event_batch_id,
-            reason="post_debrid",
-            limit_hashes={h} if h else None,
-        )
+        self._auto_placement.maybe_after_debrid(torrent, event_batch_id=event_batch_id)
+        self._placement_task = self._auto_placement.task
 
     def _set_queueing_state(self, enabled: bool | None, source: str) -> bool:
         previous_enabled = self._queueing_enabled
@@ -3952,9 +3529,7 @@ class Interceptor:
         return min(base * (2**step), 300)
 
     def _duplicates_suppress_debrid(self) -> bool:
-        """True when duplicate losers should be excluded from debrid/placement."""
-        cfg = self._store.config.duplicates
-        return bool(cfg.enabled and cfg.action in {"pause", "delete"})
+        return self._duplicates.suppresses_debrid()
 
     async def _clear_stale_duplicate_suppression(
         self,
@@ -3962,34 +3537,7 @@ class Interceptor:
         *,
         event_batch_id: int | None = None,
     ) -> None:
-        """Drop qbx-duplicate tags and resume when dedup is off or tag-only."""
-        if self._duplicates_suppress_debrid():
-            return
-        to_clear: list[str] = []
-        for t in torrents:
-            h = t.get("hash", "")
-            if h and _has_tag(t, TAG_DUPLICATE):
-                to_clear.append(h)
-        if not to_clear:
-            return
-        await self._qbt.remove_tags(to_clear, TAG_DUPLICATE)
-        for h in to_clear:
-            self._sync_local_tags(h, remove={TAG_DUPLICATE})
-        resume: list[str] = []
-        for h in to_clear:
-            t = self._sync_torrents.get(h) or {}
-            state = str(t.get("state") or "")
-            if state.startswith("paused"):
-                resume.append(h)
-        if resume:
-            await self._qbt.resume(resume)
-        self._emit(
-            "duplicates.cleared",
-            f"Cleared duplicate suppression on {len(to_clear)} torrent(s)",
-            event_batch_id=event_batch_id,
-            count=len(to_clear),
-            resumed=len(resume),
-        )
+        await self._duplicates.clear_stale_suppression(torrents, event_batch_id=event_batch_id)
 
     async def _manage_duplicates(
         self,
@@ -3997,91 +3545,7 @@ class Interceptor:
         *,
         event_batch_id: int | None = None,
     ) -> set[str]:
-        cfg = self._store.config.duplicates
-        if not cfg.enabled:
-            self._stats.duplicates = 0
-            await self._clear_stale_duplicate_suppression(torrents, event_batch_id=event_batch_id)
-            return set()
-
-        duplicate_hashes: set[str] = set()
-        quality_order = self._store.config.quality.order
-        # Offload O(n·groups) title matching so the HTTP event loop stays responsive.
-        groups = await asyncio.to_thread(_duplicate_groups, torrents, cfg.min_title_similarity)
-        remember_dupes = len(torrents) <= self._REMEMBER_ALL_THRESHOLD
-        for group in groups:
-            keep = max(
-                group,
-                key=lambda torrent: _duplicate_keep_score(
-                    torrent,
-                    self._queueing_enabled,
-                    quality_order,
-                    self._store.config.quality.prefer_debrid,
-                ),
-            )
-            duplicates_in_group: list[dict[str, object]] = []
-            for torrent in group:
-                h = torrent.get("hash", "")
-                if not h or h == keep.get("hash"):
-                    continue
-                duplicate_hashes.add(h)
-                duplicates_in_group.append(
-                    {
-                        "hash": h,
-                        "name": torrent.get("name", h),
-                        "queue_position": _queue_position(torrent),
-                        "priority": int(torrent.get("priority") or 0),
-                    }
-                )
-                if remember_dupes:
-                    self._remember(
-                        torrent,
-                        "duplicate",
-                        f"duplicate of '{keep.get('name', keep.get('hash'))}'",
-                        event_batch_id=event_batch_id,
-                    )
-            if duplicates_in_group:
-                self._emit(
-                    "duplicates.group",
-                    f"Duplicate group kept {keep.get('name', keep.get('hash'))}",
-                    event_batch_id=event_batch_id,
-                    keep_hash=keep.get("hash", ""),
-                    keep_name=keep.get("name", keep.get("hash", "")),
-                    keep_queue_position=_queue_position(keep),
-                    keep_priority=int(keep.get("priority") or 0),
-                    # Cap payload size — full loser lists freeze SSE/log consumers.
-                    duplicates=duplicates_in_group[:25],
-                    duplicate_count=len(duplicates_in_group),
-                )
-
-        self._stats.duplicates = len(duplicate_hashes)
-        if not duplicate_hashes:
-            return duplicate_hashes
-
-        hashes = sorted(duplicate_hashes)
-        await self._qbt.add_tags(hashes, TAG_DUPLICATE)
-        if cfg.action == "delete":
-            await self._qbt.delete(hashes, delete_files=False)
-            action = "deleted"
-        elif cfg.action == "pause":
-            # Intentionally permanent: unlike the pause/resume flows the
-            # interceptor uses mid-workflow, "pause" here means "this is a
-            # losing duplicate, stop wasting bandwidth on it" -- there is no
-            # automatic resume path, and there should not be one. Exempted
-            # from the pause/resume-parity audit (see docs/plans/
-            # 2026-07-29-001-fix-active-download-manager-plan.md, U4).
-            await self._qbt.pause(hashes)
-            action = "paused"
-        else:
-            action = "tagged"
-        self._stats.actions += len(hashes) if cfg.action != "tag" else 0
-        self._emit(
-            "duplicates.managed",
-            f"{action.title()} {len(hashes)} title-similar torrent(s)",
-            event_batch_id=event_batch_id,
-            count=len(hashes),
-            action=action,
-        )
-        return duplicate_hashes
+        return await self._duplicates.manage(torrents, event_batch_id=event_batch_id)
 
     def _remember(
         self,
@@ -4623,380 +4087,3 @@ class Interceptor:
             error=error,
             fallback=cfg.fallback_to_torrent,
         )
-
-
-def _is_complete(t: dict) -> bool:
-    if float(t.get("progress") or 0) >= 1:
-        return True
-    state = t.get("state", "")
-    return state.endswith("UP") or state in {"uploading", "queuedUP", "stalledUP", "pausedUP", "forcedUP"}
-
-
-def _inactive_seconds(t: dict, now: float) -> float:
-    stamps = [int(t.get(k) or 0) for k in ("last_activity", "added_on") if int(t.get(k) or 0) > 0]
-    if not stamps:
-        return 0
-    latest = max(stamps)
-    return max(0, now - latest)
-
-
-def _priority_key(t: dict, queueing_enabled: bool | None) -> tuple:
-    queue_position = _queue_position(t)
-    if queueing_enabled is not False and queue_position is not None:
-        return (0, queue_position, int(t.get("added_on") or 0), t.get("name", ""))
-    if queueing_enabled is not False and queue_position is None:
-        priority = int(t.get("priority") or 0)
-        return (1, -priority if priority > 0 else 10**9, int(t.get("added_on") or 0), t.get("name", ""))
-    if queueing_enabled is False:
-        return (0, int(t.get("added_on") or 0), int(t.get("progress") or 0), t.get("name", ""))
-    priority = int(t.get("priority") or 0)
-    queue_bucket = 1 if priority <= 0 else 0
-    return (queue_bucket + 1, -priority if priority > 0 else 10**9, int(t.get("added_on") or 0), t.get("name", ""))
-
-
-def _queue_position(t: dict) -> int | None:
-    # Real qBittorrent reports the queue position as "priority" (-1 when the
-    # torrent is not queued); the explicit names come first because other
-    # callers (and the test fakes) supply them.
-    for key in ("queue_position", "queuePosition", "queue", "priority"):
-        value = t.get(key)
-        if value is None:
-            continue
-        try:
-            pos = int(value)
-        except (TypeError, ValueError):
-            continue
-        if pos >= 0:
-            return pos
-    return None
-
-
-def _queue_frontier(torrents: list[dict], queueing_enabled: bool | None) -> dict[str, object]:
-    if queueing_enabled is False:
-        return {"position": None, "key": None, "source": "disabled"}
-    blocker_states = ACTIVE_DOWNLOAD_STATES | {"queuedDL", "allocating", "checkingDL", "checkingResumeData", "moving"}
-    blockers = [t for t in torrents if not _is_complete(t) and t.get("state", "") in blocker_states]
-    if not blockers:
-        return {"position": None, "key": None, "source": "none"}
-    positions = [(_queue_position(t), t) for t in blockers if _queue_position(t) is not None]
-    if positions:
-        frontier_position, frontier_torrent = min(positions, key=lambda item: item[0])
-        return {
-            "position": frontier_position,
-            "key": _queue_frontier_rank(frontier_torrent, queueing_enabled),
-            "source": "reported",
-        }
-    # qBittorrent did not report queue positions. Do not infer a frontier from
-    # priority alone — on large libraries every stalled candidate would sit behind
-    # thousands of queued/meta torrents and never reach debrid.
-    if not _has_queue_positions(torrents):
-        return {"position": None, "key": None, "source": "unreported"}
-    frontier_torrent = min(blockers, key=lambda t: _priority_key(t, queueing_enabled))
-    return {
-        "position": None,
-        "key": _queue_frontier_rank(frontier_torrent, queueing_enabled),
-        "source": "inferred",
-    }
-
-
-def _queue_frontier_rank(t: dict, queueing_enabled: bool | None) -> tuple:
-    queue_position = _queue_position(t)
-    if queueing_enabled is False:
-        return (0, int(t.get("added_on") or 0), int(t.get("progress") or 0))
-    if queue_position is not None:
-        return (0, queue_position, int(t.get("added_on") or 0), int(t.get("progress") or 0))
-    priority = int(t.get("priority") or 0)
-    return (1, -priority if priority > 0 else 10**9, int(t.get("added_on") or 0), int(t.get("progress") or 0))
-
-
-def _candidate_brief(t: dict) -> dict[str, int | str | None]:
-    return {
-        "hash": t.get("hash", ""),
-        "name": t.get("name", t.get("hash", "")),
-        "queue_position": _queue_position(t),
-        "priority": int(t.get("priority") or 0),
-        "state": t.get("state", ""),
-    }
-
-
-def _has_queue_positions(torrents) -> bool:
-    return any(_queue_position(t) is not None for t in torrents)
-
-
-def _duplicate_keep_score(
-    t: dict,
-    queueing_enabled: bool | None,
-    quality_order: list[str],
-    prefer_debrid: bool,
-) -> tuple:
-    queue_position = _queue_position(t)
-    if queueing_enabled is not False and queue_position is not None:
-        queue_score = 10**9 - queue_position
-    elif queueing_enabled is False:
-        queue_score = -int(t.get("added_on") or 0)
-    else:
-        priority = int(t.get("priority") or 0)
-        queue_score = priority if priority > 0 else -10**9
-    quality_score = _quality_rank(t, quality_order) if prefer_debrid else len(quality_order)
-    return (
-        1 if _is_complete(t) else 0,
-        1 if t.get("force_start") is True else 0,
-        float(t.get("progress") or 0),
-        int(t.get("num_seeds") or 0),
-        -quality_score,
-        queue_score,
-        int(t.get("added_on") or 0),
-    )
-
-
-_RES_2160_RE = re.compile(r"(?<![a-z0-9])(?:2160p|4k|uhd)(?![a-z0-9])")
-_RES_1080_RE = re.compile(r"(?<![a-z0-9])1080p(?![a-z0-9])")
-_RES_720_RE = re.compile(r"(?<![a-z0-9])720p(?![a-z0-9])")
-_RES_480_RE = re.compile(r"(?<![a-z0-9])480p(?![a-z0-9])")
-_RES_VR_RE = re.compile(r"(?<![a-z0-9])vr(?:180|360)?(?![a-z0-9])")
-_HEVC_RE = re.compile(r"(?<![a-z0-9])(?:hevc|x265|h\.?265)(?![a-z0-9])")
-_AVC_RE = re.compile(r"(?<![a-z0-9])(?:x264|h\.?264|avc)(?![a-z0-9])")
-_AV1_RE = re.compile(r"(?<![a-z0-9])av1(?![a-z0-9])")
-
-_RES_PATTERNS = {
-    "2160p": _RES_2160_RE,
-    "4k": _RES_2160_RE,
-    "uhd": _RES_2160_RE,
-    "1080p": _RES_1080_RE,
-    "720p": _RES_720_RE,
-    "480p": _RES_480_RE,
-}
-_HEVC_TOKENS = frozenset({"hevc", "x265", "h265", "h.265"})
-_AVC_TOKENS = frozenset({"x264", "h264", "h.264", "avc"})
-
-
-def _quality_token_matches(name: str, token: str, all_tokens: set[str]) -> bool:
-    parts = token.split()
-    if len(parts) == 2 and parts[0] in _RES_PATTERNS:
-        res_re = _RES_PATTERNS[parts[0]]
-        if not res_re.search(name):
-            return False
-        codec = parts[1]
-        if codec in _HEVC_TOKENS:
-            return bool(_HEVC_RE.search(name))
-        if codec in _AVC_TOKENS:
-            if _AVC_RE.search(name):
-                return True
-            if parts[0] not in all_tokens and not _HEVC_RE.search(name) and not _AV1_RE.search(name):
-                return True
-            return False
-        if codec == "av1":
-            return bool(_AV1_RE.search(name))
-    if len(parts) == 1:
-        if token in _RES_PATTERNS:
-            return bool(_RES_PATTERNS[token].search(name))
-        if token == "vr":
-            return bool(_RES_VR_RE.search(name))
-        if token in _HEVC_TOKENS:
-            return bool(_HEVC_RE.search(name))
-        if token in _AVC_TOKENS:
-            return bool(_AVC_RE.search(name))
-        if token == "av1":
-            return bool(_AV1_RE.search(name))
-    return token in name
-
-
-def _quality_rank(t: dict, quality_order: list[str]) -> int:
-    name = f"{t.get('name', '')} {t.get('save_path', '')}".lower()
-    normalized = [tok.strip().lower() for tok in quality_order]
-    all_tokens = {tok for tok in normalized if tok}
-    for idx, token in enumerate(normalized):
-        if token and _quality_token_matches(name, token, all_tokens):
-            return idx
-    return len(quality_order)
-
-
-def _duplicate_groups(torrents: list[dict], min_similarity: float = 0.9) -> list[list[dict]]:
-    """Cluster incomplete torrents by normalized-title similarity.
-
-    Precomputes keys once. Exact key matches are bucketed in O(n); remaining
-    keys only compare against existing fuzzy group representatives.
-    """
-    keyed: list[tuple[str, dict]] = []
-    for torrent in torrents:
-        if _is_complete(torrent):
-            continue
-        key = _duplicate_key(torrent)
-        if key:
-            keyed.append((key, torrent))
-
-    exact: dict[str, list[dict]] = {}
-    for key, torrent in keyed:
-        exact.setdefault(key, []).append(torrent)
-
-    # One representative torrent per unique key for fuzzy clustering.
-    reps: list[tuple[str, list[dict]]] = [(key, items) for key, items in exact.items()]
-    clusters: list[list[dict]] = []
-    for key, items in reps:
-        matched = False
-        for cluster in clusters:
-            # Compare against first key's representative string stored on cluster[0].
-            if _similarity(key, cluster[0]["_qbx_dup_key"]) >= min_similarity:
-                cluster.extend(items)
-                matched = True
-                break
-        if not matched:
-            # Tag the first torrent with the key for later comparisons (stripped below).
-            head = dict(items[0])
-            head["_qbx_dup_key"] = key
-            clusters.append([head, *items[1:]])
-
-    out: list[list[dict]] = []
-    for cluster in clusters:
-        cleaned = [{k: v for k, v in t.items() if k != "_qbx_dup_key"} for t in cluster]
-        if len(cleaned) > 1:
-            out.append(cleaned)
-    return out
-
-
-def _policy_mode(
-    health_bootstrap_deferred: bool,
-    queue_confirmation_waiting: int,
-    frontier_blocked: int,
-    pending_count: int,
-) -> str:
-    if health_bootstrap_deferred:
-        return "boot deferred"
-    if queue_confirmation_waiting:
-        return "queue confirming"
-    if frontier_blocked:
-        return "queue frontier blocked"
-    if pending_count:
-        return "ready"
-    return "idle"
-
-
-def _duplicate_key(t: dict) -> str:
-    name = t.get("name", "")
-    if not name:
-        return ""
-    name = name.lower()
-    name = re.sub(r"\[[^\]]+\]|\([^)]*\)", " ", name)
-    name = re.sub(r"\b(2160p|1080p|720p|480p|x264|x265|hevc|h264|h265|web[-_. ]?dl|bluray|remux)\b", " ", name)
-    name = re.sub(r"\.[a-z0-9]{2,5}$", " ", name)
-    name = re.sub(r"[^a-z0-9]+", " ", name).strip()
-    return name
-
-
-def _similarity(left: str, right: str) -> float:
-    if not left or not right:
-        return 0
-    return SequenceMatcher(None, left, right).ratio()
-
-
-def _result_proxy_files(result) -> list[dict]:
-    """Extract normalized ``{name, size, url, locked_link}`` rows from a debrid result."""
-    out: list[dict] = []
-    for f in getattr(result, "files", None) or []:
-        url = str(getattr(f, "url", "") or "").strip()
-        locked_link = str(getattr(f, "locked_link", "") or "").strip()
-        if not url and not locked_link:
-            continue
-        out.append(
-            {
-                "name": str(getattr(f, "name", "") or ""),
-                "size": int(getattr(f, "size", 0) or 0),
-                "url": url,
-                "locked_link": locked_link,
-            }
-        )
-    return out
-
-
-def _has_tag(t: dict, tag: str) -> bool:
-    return tag in {s.strip() for s in (t.get("tags") or "").split(",") if s.strip()}
-
-
-def _is_debrid_url(url: str) -> bool:
-    lowered = (url or "").lower()
-    return any(marker in lowered for marker in _DEBRID_URL_MARKERS)
-
-
-def _needs_debrid_webseeds(t: dict) -> bool:
-    """True when this torrent must carry a live debrid HTTP source."""
-    if _has_tag(t, TAG_SKIP):
-        return False
-    return str(t.get("state") or "") not in _SKIP_DEBRID_ENSURE_STATES
-
-
-class _Organizer:
-    def __init__(self, cfg, quality_order: list[str]) -> None:
-        self._cfg = cfg
-        self._quality_order = quality_order
-
-    def target_relpath(self, torrent: dict, file_name: str) -> Path:
-        stem = Path(file_name).stem
-        ext = Path(file_name).suffix
-        parsed = self._parse_media(torrent.get("name", ""), stem, ext)
-        if parsed["season"] is not None and parsed["episode"] is not None:
-            template = self._cfg.episode_template
-        else:
-            template = self._cfg.rename_template
-        formatted = template.format(
-            title=parsed["title"],
-            year=parsed["year"],
-            season=parsed["season"] or 0,
-            episode=parsed["episode"] or 0,
-            quality=parsed["quality"],
-            ext=parsed["ext"],
-        )
-        return _safe_template_path(formatted)
-
-    def _parse_media(self, torrent_name: str, file_stem: str, ext: str) -> dict:
-        source = " ".join(part for part in [torrent_name, file_stem] if part).lower()
-        season = episode = None
-        match = re.search(r"\bs(\d{1,2})e(\d{1,2})\b", source, re.I)
-        if match:
-            season = int(match.group(1))
-            episode = int(match.group(2))
-        year = ""
-        year_match = re.search(r"\b(19\d{2}|20\d{2})\b", source)
-        if year_match:
-            year = year_match.group(1)
-        quality = _quality_token(source, self._quality_order)
-        title = _clean_title(torrent_name, season is not None, year, quality)
-        return {
-            "title": title,
-            "year": year,
-            "season": season,
-            "episode": episode,
-            "quality": quality,
-            "ext": ext,
-        }
-
-
-def _quality_token(source: str, quality_order: list[str]) -> str:
-    source = source.lower()
-    for q in quality_order:
-        token = q.strip().lower()
-        if token and token in source:
-            return q
-    return "other"
-
-
-def _clean_title(name: str, is_episode: bool, year: str, quality: str) -> str:
-    text = name.lower()
-    text = re.sub(r"\.[a-z0-9]{2,5}$", " ", text)
-    text = re.sub(r"\b(19\d{2}|20\d{2})\b", " ", text)
-    text = re.sub(r"\bs\d{1,2}e\d{1,2}\b", " ", text)
-    text = re.sub(r"\b(2160p|1080p|720p|480p|x264|x265|hevc|h264|h265|web[-_. ]?dl|bluray|remux|hdr|dv)\b", " ", text)
-    text = re.sub(r"[\[\](){}_.-]+", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    if not text:
-        text = "unnamed"
-    return " ".join(part.capitalize() for part in text.split())
-
-
-def _safe_template_path(formatted: str) -> Path:
-    parts = [safe_filename(part) for part in formatted.replace("\\", "/").split("/") if part not in ("", ".", "..")]
-    return Path(*parts) if parts else Path("unnamed")
-
-
-def _safe_download_relpath(name: str) -> Path:
-    parts = [safe_filename(part) for part in name.replace("\\", "/").split("/") if part not in ("", ".", "..")]
-    return Path(*parts) if parts else Path("download.bin")
